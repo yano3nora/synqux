@@ -37,7 +37,7 @@ hash to check the ordering guarantee and exactly-once application of concurrent 
    the same URL with `?storm=200` to start automatically.
 4. After the storms finish, wait until all requests settle.
 
-Pruned requests beyond the 200-request limit are archived under `logs/{groupId}` and can be checked in the emulator UI.
+Pruned requests beyond the 200-request limit are archived under `logs/{groupId}/requests` and can be checked in the emulator UI.
 
 The test passes when **the ledger count and hash match exactly in every tab**. Any
 difference means there is a bug in ordering or exactly-once application.

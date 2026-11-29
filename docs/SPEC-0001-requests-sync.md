@@ -179,7 +179,7 @@ NOTE: `markApplied` を dispatch **前**へ前倒しする案は不可 (dispatch
 
 requests / game state の export があれば、端末ログなしで大半を確定できる。
 
-**retention 導入後に requests export だけで遡れるのは「snapshot + 直近適用窓」まで**。既定の物理削除で運用する場合、全履歴が必要な事故調査では発生直後に export を取得すること。Firebase adapter の `archivePrunedRequests` を有効にした場合は、`logs/{groupId}` と `requests/{groupId}` の export を seq 順に結合すれば、prune 後も全量 replay 調査ができる。
+**retention 導入後に requests export だけで遡れるのは「snapshot + 直近適用窓」まで**。Firebase adapter は既定で prune 対象の封筒を `logs/{groupId}/requests` へ退避する (ADR-0033)。`logs/{groupId}/requests` と `requests/{groupId}` の export を seq 順に結合すれば、prune 後も全量 replay 調査ができる。`archivePrunedRequests: false` で物理削除にした場合は、発生直後に export を取得すること。0.22 以前から続く group は、退避を有効にしていた期間の封筒が `logs/{groupId}/{requestId}` にあるので、それも結合する。
 
 1. **requests export と state export を取る** (`requests/{gameId}` と `games/{gameId}`。state は JSON 文字列として格納されている点に注意)
 2. **まず requestedBy / responsedBy を見る**: 誰が操作し、誰が host だったか。複数プレイヤー交錯説・host migration の有無はここで数分で判定できる。`requested` と `responsed` (いずれも serverNow 基準、ADR-0008) の差で「依頼から裁定までの遅延」も export だけで確認できる。ただしこの `responsed` は host 側の裁定時刻で、**socket の待ちを含まない**。反映遅延の調査は次の inspections を使う
@@ -189,9 +189,9 @@ requests / game state の export があれば、端末ログなしで大半を�
 
 ### 反映遅延の調査: inspections の読み方 (ADR-0030)
 
-「全員の反映が数秒遅れる」「リロードした人だけ軽くなる」は host の上り帯域の症状 (リロードした端末は最新接続として host になり、local write の即時反映で遅れを感じなくなる)。`inspections/{groupId}` の export で確定する。
+「全員の反映が数秒遅れる」「リロードした人だけ軽くなる」は host の上り帯域の症状 (リロードした端末は最新接続として host になり、local write の即時反映で遅れを感じなくなる)。`logs/{groupId}/inspections` の export で確定する。
 
-1. `inspections/{groupId}` を export する (firebase console。prune されないので事故後でも残る)
+1. `logs/{groupId}/inspections` を export する (firebase console。prune されないので事故後でも残る)
 2. `responsed - requested` の p50 / p95 / max を出す。`responsed` はサーバ採番で、直前 snapshot の後ろに積まれた裁定の到着時刻 = host の上りの待ちを含む
 
 ```sh

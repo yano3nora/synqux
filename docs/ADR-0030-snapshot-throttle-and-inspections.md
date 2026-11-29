@@ -40,7 +40,7 @@ synqux も「host は request を 1 件処理するたびに全量を永続化�
 - 測る区間は `responsed - requested` = 「request 登録から裁定のサーバ到着まで」。socket 上で直前 snapshot の後ろに積まれるため、host の上りの待ちを含む。非 host の適用までは含まない (download 側で、今回の計測では 10ms 台)
 - `snapshotBytes` は直前に commit した snapshot payload の UTF-8 byte 数 (session 寿命)。`snapshotBytes × 裁定レート` が上り帯域に対してどこまで来ているかで、option の要否を遅延が出る前に予測できる
 - `createSynqux({ inspections: false })` で omit する。`inspectResponse` を持たない transport では黙って skip する。失敗は握りつぶし、裁定・適用・snapshot に影響させない
-- **request node には書かない**。購読中の node へサーバ採番値を書くと、書き手には推定値と確定値で changed が 2 回届く。二重配送は core が捨てられるが、意味のない配送を全端末に増やす理由がない。firebase は `inspections/{groupId}/{requestId}` へ plain `set()` する
+- **request node には書かない**。購読中の node へサーバ採番値を書くと、書き手には推定値と確定値で changed が 2 回届く。二重配送は core が捨てられるが、意味のない配送を全端末に増やす理由がない。firebase は `logs/{groupId}/inspections/{requestId}` へ plain `set()` する (配置は ADR-0033)
 - **prune しない**。1 件 100 byte 程度で、事故前の記録を残すことが目的。物理削除は connections / channel 'none' と同じく consumer の data lifecycle
 
 ### 4. 既存の `responsed` は置き換えない
@@ -60,6 +60,6 @@ synqux も「host は request を 1 件処理するたびに全量を永続化�
 
 - transport 契約に optional method `inspectResponse` (契約 19) を追加。既存 adapter は未実装でも動作が変わらない (0.x minor)
 - `CreateSynquxConfig` に `snapshot` / `inspections` を追加。既定値は現行挙動 + inspections on
-- firebase の data 配置に `inspections/{groupId}/{requestId}` が増える。consumer の data lifecycle (group 破棄時の削除) に含める
+- firebase の data 配置に `logs/{groupId}/inspections/{requestId}` が増える (配置は ADR-0033)。consumer の data lifecycle (group 破棄時の削除) に含める
 - memory hub に `inspectResponse` と `inspect.inspections(groupId)` を追加し、simulation test で policy と記録を固定する
 - SPEC-0001 Trouble Shooting に inspections の読み方と閾値の目安を追加する

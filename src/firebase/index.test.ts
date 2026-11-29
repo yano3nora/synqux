@@ -638,9 +638,9 @@ describe('firebaseTransport', () => {
     )
   })
 
-  it('pruneRequests: archive off (既定) で seq なしを除外し、閾値未満だけを削除する', async () => {
+  it('pruneRequests: archive off で seq なしを除外し、閾値未満だけを削除する', async () => {
     h.pushKeys.push('conn-1')
-    const { transport } = await connect()
+    const { transport } = await connect({ archivePrunedRequests: false })
     h.getMock.mockResolvedValueOnce({
       exists: () => true,
       val: () => null,
@@ -667,9 +667,9 @@ describe('firebaseTransport', () => {
     )
   })
 
-  it('pruneRequests: archive on で requests から logs へ root-level update 1 回で退避する', async () => {
+  it('pruneRequests: 既定で requests から logs/{groupId}/requests へ root-level update 1 回で退避する', async () => {
     h.pushKeys.push('conn-1')
-    const { transport } = await connect({ archivePrunedRequests: true })
+    const { transport } = await connect()
     const oldEnvelope = { seq: 4, action: { type: 'game/old' } }
     h.getMock.mockResolvedValueOnce({
       exists: () => true,
@@ -691,7 +691,7 @@ describe('firebaseTransport', () => {
       expect.objectContaining({ path: undefined }),
       {
         [`requests/${GROUP_ID}/old`]: null,
-        [`logs/${GROUP_ID}/old`]: oldEnvelope,
+        [`logs/${GROUP_ID}/requests/old`]: oldEnvelope,
       },
     )
   })
@@ -960,9 +960,10 @@ describe('firebaseTransport', () => {
     )
   })
 
-  it('inspectResponse: inspections/{groupId}/{id} へ record とサーバ採番の responsed を set する (契約 19)', async () => {
+  it('inspectResponse: logs/{groupId}/inspections/{id} へ record とサーバ採番の responsed を set する (契約 19)', async () => {
     h.pushKeys.push('conn-1')
     const { transport, selfId } = await connect()
+    h.setMock.mockClear() // connect の presence 登録を除く
 
     await transport.inspectResponse!('req-1', {
       requested: 1_000,
@@ -972,11 +973,12 @@ describe('firebaseTransport', () => {
       snapshotBytes: 345,
     })
 
-    const [target, value] = h.setMock.mock.calls.at(-1) as unknown as [
+    expect(h.setMock).toHaveBeenCalledTimes(1)
+    const [target, value] = h.setMock.mock.calls[0] as unknown as [
       { path: string },
       Record<string, unknown>,
     ]
-    expect(target.path).toBe(`inspections/${GROUP_ID}/req-1`)
+    expect(target.path).toBe(`logs/${GROUP_ID}/inspections/req-1`)
     expect(value).toEqual({
       requested: 1_000,
       responsedBy: selfId,

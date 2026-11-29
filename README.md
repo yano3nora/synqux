@@ -448,7 +448,7 @@ createSynqux({
 
 **Behavior.**
 
-- Each inspection is `{ requested, responsed, responsedBy, epoch, seq, snapshotBytes }` where `responsed` is server-stamped on arrival (firebase: `inspections/{groupId}/{requestId}`). `responsed - requested` is the request-to-adjudication latency **including the host's upstream queue**; `snapshotBytes` × adjudication rate tells you how close you are to the host's upstream bandwidth before anyone complains. Reading procedure and thresholds: SPEC-0001 "Trouble Shooting".
+- Each inspection is `{ requested, responsed, responsedBy, epoch, seq, snapshotBytes }` where `responsed` is server-stamped on arrival (firebase: `logs/{groupId}/inspections/{requestId}`). `responsed - requested` is the request-to-adjudication latency **including the host's upstream queue**; `snapshotBytes` × adjudication rate tells you how close you are to the host's upstream bandwidth before anyone complains. Reading procedure and thresholds: SPEC-0001 "Trouble Shooting".
 - Inspections are never pruned (a record is ~100 bytes); deleting them when a group is discarded is the consumer's data lifecycle, like `connections/`.
 - Throttling keeps the first write immediate and persists only the latest state at the end of each window; `flushOn` actions persist immediately; `unsubscribe` starts a pending write before disconnecting (it does not wait for the ack). Restore replays the responded requests after the snapshot, so a staler snapshot only means more replay. The cost: `fire: 'persisted'` listeners fire up to `throttleMs` later (hence the limit below half the 30s drop timeout), and the dual-host window widens by the same amount. Keep it off until inspections show a reason.
 
@@ -502,8 +502,10 @@ if (import.meta.hot) {
 
 - In your RTDB rules, set `".indexOn": ["seq"]` on `requests/$groupId` for the retention query.
 - Design read/write authorization from Authentication and room membership yourself. Anonymous auth alone does not prevent access to other rooms or data tampering.
-- To keep full replay data after pruning, `firebaseTransport(db, { archivePrunedRequests: true })` moves pruned requests to `logs/`. `logs/` grows unbounded — the consumer owns its size and its deletion when a group is discarded.
-- `inspections/{groupId}` (adjudication latency records, ADR-0030) is written by default and never pruned. Export it when players report lag; delete it with the group.
+- Allow writes to `logs/$groupId` in your RTDB rules. The adapter keeps its investigation records there (ADR-0033). If the write is denied, no record is kept. Pruning also fails silently and `requests/` keeps growing, unless `archivePrunedRequests` is `false`.
+    - `logs/{groupId}/requests` holds pruned requests. Join it with `requests/{groupId}` by `seq` to replay the full history. Pass `firebaseTransport(db, { archivePrunedRequests: false })` to delete pruned requests instead.
+    - `logs/{groupId}/inspections` holds adjudication latency records (ADR-0030). Export it when players report lag.
+- `logs/{groupId}` is never pruned and grows unbounded. The consumer owns its size and deletes it when a group is discarded.
 
 ### Typed `useSelector` / `useDispatch`
 
@@ -730,7 +732,7 @@ This is the only export — reading is done by passing the core selectors (`sele
 
 | export | description |
 | --- | --- |
-| `firebaseTransport(db, options?)` | Firebase RTDB adapter. `options.archivePrunedRequests` moves pruned requests to `logs/` |
+| `firebaseTransport(db, options?)` | Firebase RTDB adapter. Pruned requests move to `logs/{groupId}/requests` by default; `options.archivePrunedRequests: false` deletes them |
 
 ## Development
 - node 20+ (development pins node 24 via mise)

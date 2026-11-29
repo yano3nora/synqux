@@ -42,7 +42,7 @@ const BOT_FILL_TARGET = 50
 // app in one slice (see demo/slice.ts); apps with many domains compose
 // sub-reducers into one slice instead (README NOTE).
 const synqux = createSynqux({
-  transport: firebaseTransport(db, { archivePrunedRequests: true }),
+  transport: firebaseTransport(db),
   synced: demoSlice.reducer,
   locals: {},
   // Bot mode (?bot=1): a host-driven multi-step chain. Every rule derives its

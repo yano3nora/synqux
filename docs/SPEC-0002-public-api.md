@@ -985,10 +985,10 @@ export type SynquxTransport = SnapshotStore & {
 | `serverNow` | `.info/serverTimeOffset` 補正 | `currentServerTimestamp()` |
 | `pushRequest` | `push()` (push id = 挿入順辞書順単調・端末時計依存) | `create-request.ts` |
 | `respondRequest` | `runTransaction()` で expected と保存済み response を比較して node 全体を書く (`applyLocally: false`、abort 時は現在値を返す。契約 18、ADR-0029)。ack で resolve | `response-to-request.ts` |
-| `pruneRequests` | `orderByChild('seq').endBefore(beforeSeq)` で取得し、seq なしをコード側で除外。既定は requests から物理削除、`archivePrunedRequests` 有効時は root-level multi-path `update()` で `logs/` へ原子的に退避 | なし |
+| `pruneRequests` | `orderByChild('seq').endBefore(beforeSeq)` で取得し、seq なしをコード側で除外。既定は root-level multi-path `update()` で `logs/{groupId}/requests` へ原子的に退避 (ADR-0033)、`archivePrunedRequests: false` で requests から物理削除 | なし |
 | `subscribeRequests` | `onChildAdded` / `onChildChanged` + `orderByKey().startAfter(after)` | `subscribe-requests.ts` / `game-requests-query.ts` |
 | `saveSnapshot` | `set(ref, payload)` (payload は文字列なので undefined 落ち・空配列消失が起きない) | `update-game-state.ts` |
-| `inspectResponse` | `inspections/{groupId}/{requestId}` へ `set({ ...record, responsed: serverTimestamp() })`。購読中の request node には書かない (サーバ採番値は推定値と確定値で changed を二重配送する)。契約 19、ADR-0030 | なし (移植元は暫定措置として同型の `inspections/` を後付け) |
+| `inspectResponse` | `logs/{groupId}/inspections/{requestId}` へ `set({ ...record, responsed: serverTimestamp() })`。購読中の request node には書かない (サーバ採番値は推定値と確定値で changed を二重配送する)。契約 19、ADR-0030 | なし (移植元は暫定措置として同型の `inspections/` を後付け) |
 | `publishChannel` / `subscribeChannel` | `channels/{groupId}/{channel}/{key}` へ `set()` (cleanup 'disconnect' は set より先に `onDisconnect().remove()` を確定)。購読は `onChildAdded` / `onChildChanged` を onChanged へ畳み、`onChildRemoved` を onRemoved へ | `cursor-self.tsx` / `cursor-other.tsx` (RTDB 直書き) の一般化 (ADR-0028) |
 
 移植元で `subscribe-requests.ts` (firebase 層) に置かれていた at-least-once 対応 (added 重複破棄・裁定済み added の changed 振り分け) は、**core の受信ルーティングへ移した** (どの transport でも起きうる普遍的な問題のため)。prev チェーン由来の対応 (prevKey 補完等) は seq 化 (ADR-0002) で不要になり消滅

@@ -62,11 +62,14 @@ const INVALID_GROUP_ID_CHARS = /[.#$/[\]\u0000-\u001f\u007f]/
  * データ配置は移植元テンプレートと同一:
  * - `connections/{groupId}/{peerId}` — presence (onDisconnect で自動削除)
  * - `requests/{groupId}/{requestId}` — request 封筒 (push id 採番 = 挿入順辞書順)
- * - `logs/{groupId}/{requestId}` — prune 済み request の調査ログ (opt-in)
  * - `games/{groupId}` — fence と canonical JSON snapshot payload
  * - `channels/{groupId}/{channel}/{key}` — 裁定なし LWW KV (契約 14-16、ADR-0028)
- * - `inspections/{groupId}/{requestId}` — 裁定到達の調査記録 (契約 19、ADR-0030)。
- *   prune 対象外で、物理削除は consumer の data lifecycle
+ * - `logs/{groupId}/requests/{requestId}` — prune 済み request の封筒。
+ *   `archivePrunedRequests: false` で退避せず削除する
+ * - `logs/{groupId}/inspections/{requestId}` — 裁定到達の調査記録 (契約 19、ADR-0030)
+ *
+ * `logs/{groupId}` は調査用の記録をまとめる場所 (ADR-0033)。同期経路は読まず、
+ * prune もしない。物理削除は consumer の data lifecycle
  *
  * 前提: firebase auth (匿名認証等) は consumer が transport 生成前に済ませること。
  * at-least-once の吸収 (重複・遅延・振り分け) は core の責務のため、この adapter は
@@ -114,10 +117,10 @@ export const firebaseTransport = (
 
   const connectionsPath = (groupId: string) => `connections/${groupId}`
   const requestsPath = (groupId: string) => `requests/${groupId}`
-  const logsPath = (groupId: string) => `logs/${groupId}`
+  const prunedRequestsPath = (groupId: string) => `logs/${groupId}/requests`
   const snapshotPath = (key: string) => `games/${key}`
   const inspectionPath = (groupId: string, id: string) =>
-    `inspections/${groupId}/${id}`
+    `logs/${groupId}/inspections/${id}`
   const channelValuePath = (groupId: string, channel: string, key: string) =>
     `channels/${groupId}/${channel}/${key}`
 
@@ -590,12 +593,12 @@ export const firebaseTransport = (
       })
 
       if (Object.keys(deletions).length > 0) {
-        if (options?.archivePrunedRequests) {
+        if (options?.archivePrunedRequests !== false) {
           const moves: Record<string, unknown> = {}
 
           for (const [id, envelope] of Object.entries(archives)) {
             moves[`${requestsPath(groupId)}/${id}`] = null
-            moves[`${logsPath(groupId)}/${id}`] = envelope
+            moves[`${prunedRequestsPath(groupId)}/${id}`] = envelope
           }
 
           // requests から消え、logs にも無い中間状態を作らないよう、
