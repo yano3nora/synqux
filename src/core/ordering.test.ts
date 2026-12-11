@@ -79,6 +79,7 @@ describe('createOrdering (ADR-0002)', () => {
       const ordering = createOrdering()
       expect(ordering.beginHosting()).toBe(1)
       ordering.observe({ epoch: 1, seq: 1, own: true })
+      ordering.markApplied(1, 'X', 1)
 
       // 自分の保存の fence (同じ epoch) では進めない
       ordering.observeFence(1)
@@ -90,6 +91,30 @@ describe('createOrdering (ADR-0002)', () => {
       // 未復元の状態は、古い世代のままである (checkpoint の比較で正史に負ける)
       expect(ordering.state().epoch).toBe(1)
       expect(ordering.beginHosting()).toBe(3)
+    })
+
+    it('host でない間の state は、未適用の裁定で観測した epoch を名乗らない', () => {
+      const ordering = createOrdering()
+      expect(ordering.beginHosting()).toBe(1)
+      ordering.observe({ epoch: 1, seq: 1, own: true })
+      ordering.markApplied(1, 'X', 1)
+      ordering.endHosting()
+
+      // seq 2 を受け取れず、別の host の seq 3 (epoch 2) だけを観測した
+      ordering.observe({ epoch: 2, seq: 3 })
+
+      // 状態は (1, 1) のままである。保存済みの (2, 2) との比較で負け、checkpoint しない
+      expect(ordering.state()).toMatchObject({ epoch: 1, appliedSeq: 1 })
+      // 採番は、観測した epoch を跨ぐ
+      expect(ordering.beginHosting()).toBe(3)
+    })
+
+    it('restore は状態の epoch を snapshot の値で置き換える', () => {
+      const ordering = createOrdering()
+      ordering.markApplied(1, 'X', 5)
+      ordering.restore({ epoch: 2, appliedSeq: 4, applied: {} })
+
+      expect(ordering.state()).toMatchObject({ epoch: 2, appliedSeq: 4 })
     })
 
     it('observe は観測済み最大 seq を追跡する', () => {

@@ -199,6 +199,33 @@ describe('host slow', () => {
     expect(peerSlow(hub, a)).not.toBe(true)
   })
 
+  it('適用窓から消えた裁定の ack 待ちも、降格で計測から外す', async () => {
+    const hub = createMemoryHub()
+    // このテストは slow の表示ではなく、待ちの一覧の後始末だけを見る
+    const b = createHubClient(hub)
+    const a = createHubClient(hub)
+    await b.sync.subscribe({ store: b.store, groupId: GROUP_ID })
+    await a.sync.subscribe({ store: a.store, groupId: GROUP_ID })
+    await settle(10)
+    // 1 件目の ack は最後まで返さない。適用は進むので、後続の裁定は止まらない
+    hub.faults.holdAck('000000000001')
+    for (let index = 0; index < 205; index += 1) {
+      b.store.dispatch({ type: 'game/increment', payload: 1 })
+      await vi.advanceTimersByTimeAsync(20)
+    }
+    await settle(5)
+    expect(a.store.getState().game.count).toBe(205)
+    expect(peerSlow(hub, a)).toBe(true)
+
+    await a.sync.setRole('guest')
+    await settle(5)
+    await a.sync.setRole('player')
+    await settle(130)
+
+    expect(peerSlow(hub, a)).toBe(false)
+    expect(selectIsHostSlow(b.store.getState())).toBe(false)
+  })
+
   it('presence の書き込みが失敗したら、次の判定で書き直す', async () => {
     const hub = createMemoryHub()
     const b = createHubClient(hub)

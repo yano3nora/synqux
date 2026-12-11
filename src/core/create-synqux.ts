@@ -198,6 +198,30 @@ type SessionSyncState = {
    * 判定するために持つ。commit / 放棄のどちらでも必ず外す (残すと slow が戻らない)
    */
   pendingResponds: Map<RequestEnvelope['id'], number>
+
+  /**
+   * pendingResponds のうち、この端末で適用済みになった request。降格した端末は
+   * これらの ack を待たない。適用窓 (ordering.isApplied) は 200 件で id を忘れるため、
+   * 別に持つ
+   */
+  appliedPendingResponds: Set<RequestEnvelope['id']>
+}
+
+const markPendingRespondApplied = (
+  syncState: SessionSyncState,
+  id: RequestEnvelope['id'],
+): void => {
+  if (syncState.pendingResponds.has(id)) {
+    syncState.appliedPendingResponds.add(id)
+  }
+}
+
+/** 適用済みの respond を ack 待ちの計測から外す (host でなくなった端末が呼ぶ) */
+const dropAppliedPendingResponds = (syncState: SessionSyncState): void => {
+  for (const id of syncState.appliedPendingResponds) {
+    syncState.pendingResponds.delete(id)
+  }
+  syncState.appliedPendingResponds.clear()
 }
 
 const createSessionSyncState = (): SessionSyncState => ({
@@ -215,6 +239,7 @@ const createSessionSyncState = (): SessionSyncState => ({
   lastSnapshotBytes: 0,
   ackSamples: [],
   pendingResponds: new Map(),
+  appliedPendingResponds: new Set(),
 })
 
 const updatePersistedWatermark = (
@@ -1703,12 +1728,7 @@ export const createSynqux = <
       ordering.endHosting()
       // 前の任期の respond のうち、別の裁定で適用済みになったものは ack を待つ
       // 意味がない。health timer の判定の合間に再昇格しても、古い待ちを残さない
-      const { pendingResponds } = session.syncState
-      for (const id of pendingResponds.keys()) {
-        if (ordering.isApplied(id)) {
-          pendingResponds.delete(id)
-        }
-      }
+      dropAppliedPendingResponds(session.syncState)
     }
   }
 
@@ -1969,6 +1989,7 @@ export const createSynqux = <
           // 遅れて届いた ack を、slow 判定の値に戻さない
           const measured =
             adjudicationSession?.syncState.pendingResponds.delete(id) ?? false
+          adjudicationSession?.syncState.appliedPendingResponds.delete(id)
 
           if (abandonedDelivery || adoptedStored) {
             // fork は終了せず、外側の既存分岐で host / entity / 適用を再評価する
@@ -2251,7 +2272,8 @@ export const createSynqux = <
           // 負荷軽減のため dispatch せず console へ直接出力する (ADR-0008)
           if (entity.result?.type === 'error' && !entity.result.message) {
             emitLog(current, entity.result)
-            ordering.markApplied(seq, id)
+            ordering.markApplied(seq, id, entity.epoch)
+            markPendingRespondApplied(deliverySyncState, id)
             deliverySyncState.replayDeliveredIds.delete(id)
             waker.notify() // 適用完了: 次の seq を待つ fork を起こす
             resolvePendingDispatch(entity.result)
@@ -2293,7 +2315,8 @@ export const createSynqux = <
             // appliedSeq が進んでいない」観測窓を作らない — この窓があると
             // 他 fork が rival 消失を「自分が勝者」と誤認し得る。
             // NOTE dispatch **前**への前倒しは不可 (失敗時に seq が永久欠番になる)
-            ordering.markApplied(seq, id)
+            ordering.markApplied(seq, id, entity.epoch)
+            markPendingRespondApplied(deliverySyncState, id)
             deliverySyncState.replayDeliveredIds.delete(id)
             waker.notify() // 適用完了: 次の seq を待つ fork を起こす
 
@@ -3127,14 +3150,12 @@ export const createSynqux = <
       for (const sample of ackSamples) {
         maxAckMs = Math.max(maxAckMs, sample.ackMs)
       }
-      const isHost = isSelfHost(store.getState() as TRoot)
-      for (const [id, startedAt] of pendingResponds) {
-        // host でなくなった後、別の裁定で適用済みになった respond は ack を待つ
-        // 意味がない。残すと、ack が返らない限り slow が戻らない
-        if (!isHost && ordering.isApplied(id)) {
-          pendingResponds.delete(id)
-          continue
-        }
+      // host でなくなった後、適用済みになった respond は ack を待つ意味がない。
+      // 残すと、ack が返らない限り slow が戻らない
+      if (!isSelfHost(store.getState() as TRoot)) {
+        dropAppliedPendingResponds(syncState)
+      }
+      for (const startedAt of pendingResponds.values()) {
         maxAckMs = Math.max(maxAckMs, now - startedAt)
       }
 

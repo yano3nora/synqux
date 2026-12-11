@@ -48,6 +48,7 @@ synqux は、consumer が認証・認可した**協調的な非敵対クライ�
         - 他の host が同じ epoch で裁定した封筒を観測したら、次の裁定で跨ぐ。dual-host 窓の衝突である
         - 保存済み snapshot の fence の epoch も、採番で跨ぐ。理由: 他の host が checkpoint だけで進めた世代は、封筒に現れない
         - fence の epoch は採番にだけ使う。適用済みの状態の epoch には混ぜない。理由: 未復元の状態が新しい世代を名乗ると、checkpoint が正史を上書きできる
+        - host でない端末の状態の epoch は、適用か復元で確定した値である。未適用の裁定で観測した epoch は名乗らない。理由: 裁定が欠けた端末の checkpoint が、保存済みの新しい snapshot を古い状態で上書きできる
     - → 到着順がバラついても全端末の適用順は host 基準で一致する。封筒に焼かれた seq 自体が「実際に適用された順序」の ground truth (requests export を seq 順に並べれば適用列が復元できる)
 - **reducer の作り方 (validation = result)** — `src/core/results.ts` (`withDefaultResult` / `withErrorResult` / `generateResult`)
     - reducer は logic validation に失敗したら state を変えず `state.result` に error を積む。host は `rootReducer` を試し実行し、`selectSynced(next).result.type` (`error` / `success`) で request の受理・拒否を判定する

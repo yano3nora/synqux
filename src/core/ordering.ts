@@ -115,7 +115,7 @@ export type Ordering = {
   isBeyondWindow(seq: number): boolean
 
   /** 適用完了の記録。appliedSeq を進め、直近窓へ id を積む */
-  markApplied(seq: number, id: RequestEnvelope['id']): void
+  markApplied(seq: number, id: RequestEnvelope['id'], epoch?: number): void
 
   /** transport の added 重複配送ガード (request id ベース) */
   acceptAdded(id: RequestEnvelope['id']): boolean
@@ -141,6 +141,12 @@ export const createOrdering = (): Ordering => {
   let maxForeignEpoch = 0
   /** 保存済み snapshot の fence で観測した最大 epoch。採番の下限にだけ使う */
   let maxFenceEpoch = 0
+  /**
+   * 適用・復元で確定した状態の epoch。host でない間の state() はこれを名乗る。
+   * maxSeenEpoch (未適用の裁定の観測を含む) を名乗らせると、裁定が欠けた端末の
+   * checkpoint が、保存済みの新しい snapshot を古い状態で上書きできてしまう
+   */
+  let appliedEpoch = 0
   /** 観測済み最大 seq (他 host の裁定を含む)。gap の証拠なので retract で消さない */
   let maxObservedSeq = 0
   /** 自分の発行高水位。retractIssue はこれだけを戻す (ADR-0029) */
@@ -177,6 +183,7 @@ export const createOrdering = (): Ordering => {
      */
     restore(state) {
       appliedSeq = state.appliedSeq
+      appliedEpoch = state.epoch
       maxSeenEpoch = Math.max(maxSeenEpoch, state.epoch)
       appliedWindow.clear()
       appliedIds.clear()
@@ -189,6 +196,7 @@ export const createOrdering = (): Ordering => {
 
     reset() {
       appliedSeq = 0
+      appliedEpoch = 0
       myEpoch = null
       maxObservedSeq = 0
       myIssuedSeq = 0
@@ -204,7 +212,7 @@ export const createOrdering = (): Ordering => {
         applied[seq] = id
       }
 
-      return { epoch: myEpoch ?? maxSeenEpoch, appliedSeq, applied }
+      return { epoch: myEpoch ?? appliedEpoch, appliedSeq, applied }
     },
 
     appliedSeq() {
@@ -286,7 +294,7 @@ export const createOrdering = (): Ordering => {
       applied[seq] = id
 
       return {
-        epoch: myEpoch ?? maxSeenEpoch,
+        epoch: myEpoch ?? appliedEpoch,
         appliedSeq: Math.max(appliedSeq, seq),
         applied,
       }
@@ -308,8 +316,9 @@ export const createOrdering = (): Ordering => {
       return seq <= appliedSeq - APPLIED_WINDOW_SIZE
     },
 
-    markApplied(seq, id) {
+    markApplied(seq, id, epoch) {
       appliedSeq = Math.max(appliedSeq, seq)
+      appliedEpoch = Math.max(appliedEpoch, epoch ?? 0)
       appliedWindow.set(seq, id)
       appliedIds.add(id)
       trimWindow()
