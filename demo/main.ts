@@ -203,6 +203,22 @@ const setRole = async (nextRole: PeerRole): Promise<void> => {
 el('role-guest').onclick = () => void setRole('guest')
 el('role-player').onclick = () => void setRole('player')
 
+// ---- Re-subscribe on the same instance (checks the session boundary) ----
+el('unsubscribe').onclick = () =>
+  void synqux.unsubscribe().then(() => {
+    el('status').textContent = 'unsubscribed'
+  })
+el('subscribe').onclick = () =>
+  void synqux
+    .subscribe({ store, groupId, role, signal: AbortSignal.timeout(30_000) })
+    .then(() => {
+      el('status').textContent = 'connected'
+    })
+    .catch((error: unknown) => {
+      console.error(error)
+      el('status').textContent = 'failed to subscribe'
+    })
+
 // ---- Start syncing (register presence -> restore snapshot -> subscribe to requests) ----
 // Non-React consumers subscribe to the instance directly and handle failure UX here.
 void synqux
