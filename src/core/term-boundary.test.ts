@@ -7,7 +7,7 @@ import type { RequestEnvelope, SynquxTransport } from './types.js'
 const GROUP_ID = 'group-term-boundary'
 
 type Respond = SynquxTransport['respondRequest']
-type Stamp = { id: string; epoch: number; seq: number }
+type Stamp = { id: string; ballot: number; seq: number }
 
 /**
  * host の任期の境界 (降格と再昇格) をまたぐ裁定 fork の挙動。
@@ -34,7 +34,7 @@ describe('host の任期の境界', () => {
     const attempts: Stamp[] = []
     const sent: Stamp[] = []
     const respondRequest: Respond = async (id, patch, expected) => {
-      const stamp = { id, epoch: patch.epoch, seq: patch.seq }
+      const stamp = { id, ballot: patch.ballot, seq: patch.seq }
       attempts.push(stamp)
       await gates.get(id)
       sent.push(stamp)
@@ -120,7 +120,7 @@ describe('host の任期の境界', () => {
 
     const issued = sent
       .filter((response) => response.id !== '000000000001')
-      .map((response) => `${String(response.epoch)}:${String(response.seq)}`)
+      .map((response) => `${String(response.ballot)}:${String(response.seq)}`)
     expect(new Set(issued).size).toBe(issued.length)
     expect(a.store.getState().game.count).toBe(111)
     expect(b.store.getState().game.count).toBe(111)
@@ -184,7 +184,7 @@ describe('host の任期の境界', () => {
     consoleError.mockRestore()
   })
 
-  it('再昇格の後は、前の任期の裁定を再送せず、新しい epoch で裁定し直す', async () => {
+  it('再昇格の後は、前の任期の裁定を再送せず、新しい ballot で裁定し直す', async () => {
     const { a, b, gate, gateA, attempts } = await arrange()
     // 注入した respond の失敗は console.error へ出る (想定内)
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -207,9 +207,9 @@ describe('host の任期の境界', () => {
     gateB1.fail()
     await settle(30)
 
-    // 次の送信は、凍結済みの response の再送ではなく、新しい epoch の裁定である
+    // 次の送信は、凍結済みの response の再送ではなく、新しい ballot の裁定である
     expect(attempts).toHaveLength(2)
-    expect(attempts[1]!.epoch).toBeGreaterThan(attempts[0]!.epoch)
+    expect(attempts[1]!.ballot).toBeGreaterThan(attempts[0]!.ballot)
 
     gateA1.release()
     await settle(30)
@@ -218,7 +218,7 @@ describe('host の任期の境界', () => {
     consoleError.mockRestore()
   })
 
-  it('再購読の後は、前の session の裁定を再送せず、新しい epoch で裁定し直す', async () => {
+  it('再購読の後は、前の session の裁定を再送せず、新しい ballot で裁定し直す', async () => {
     const { a, b, gate, gateA, attempts } = await arrange()
     // 注入した respond の失敗は console.error へ出る (想定内)
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -238,9 +238,9 @@ describe('host の任期の境界', () => {
     await settle(30)
     expect(selectIsHost(b.store.getState())).toBe(true)
 
-    // 前の session の seq の発行は残らず、b は新しい epoch で裁定し直す
+    // 前の session の seq の発行は残らず、b は新しい ballot で裁定し直す
     expect(attempts).toHaveLength(2)
-    expect(attempts[1]!.epoch).toBeGreaterThan(attempts[0]!.epoch)
+    expect(attempts[1]!.ballot).toBeGreaterThan(attempts[0]!.ballot)
 
     gateA1.release()
     await settle(30)

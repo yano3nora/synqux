@@ -24,7 +24,7 @@ export type GameAction = Action<`game/${string}`> & {
     dispatched?: number
     responsedBy?: string
     responsed?: number
-    epoch?: number
+    ballot?: number
     seq?: number
   }
 }

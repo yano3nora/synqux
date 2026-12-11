@@ -9,7 +9,7 @@ synqux adds client-hosted realtime multi-device sync to Redux (Redux Toolkit) ap
 
 **The reducer is the only arbiter.** Validation lives in the reducer: on failure it returns the unchanged state plus an error result (`withErrorResult`). The host trial-runs the reducer against a request and accepts or rejects it based on that result. Because the reducer is the single source of judgment, the same code runs identically on host, client, and standalone (sync disabled) — no branching logic per role.
 
-**One host, one order.** Each sync group has exactly one host, derived deterministically from the connected peer pool (with automatic migration when the host leaves). The host stamps each accepted request with a sequence number `(epoch, seq)`, and every device applies actions strictly in that order. Rejected requests change nothing; only the requester is notified of the result.
+**One host, one order.** Each sync group has exactly one host, derived deterministically from the connected peer pool (with automatic migration when the host leaves). The host stamps each accepted request with a sequence number `seq` and a ballot number, and every device applies actions strictly in `seq` order. The ballot only decides the winner when two hosts stamp the same `seq`. Rejected requests change nothing; only the requester is notified of the result.
 
 **Synced state vs. local state.** Your root state is split in two: exactly **one synced slice** (shared and arbitrated across devices) and any number of **locals slices** (per-device state such as scenes, UI, sound). Locals reducers can observe synced actions and their outcomes, so per-device presentation follows shared state without being part of it.
 
@@ -231,7 +231,7 @@ case 'game/harvest': {
 **Behavior.**
 
 - On the sync path, `meta.dispatched` is overwritten at request time with the transport's server-based clock (`serverNow()`).
-- Reducers may use `requestedBy` / `dispatched` for game decisions. Response fields (`responsedBy`, `responsed`, `epoch`, `seq`) are diagnostics for middleware, listeners, DevTools, and logs; do not branch synced state on them because dual-host candidates may differ (SPEC-0002).
+- Reducers may use `requestedBy` / `dispatched` for game decisions. Response fields (`responsedBy`, `responsed`, `ballot`, `seq`) are diagnostics for middleware, listeners, DevTools, and logs; do not branch synced state on them because dual-host candidates may differ (SPEC-0002).
 - Performance: the firebase transport subscribes to `.info/serverTimeOffset` once at connection and caches it, so `serverNow()` is `Date.now() + offset` — O(1), no round trip per request.
 - Caveat: in standalone mode, `dispatched` falls back to the device clock. A single device can't disagree with itself, but "server-based" is only guaranteed on the sync path.
 
@@ -450,7 +450,7 @@ createSynqux({
 **Behavior.**
 
 - Once a second the host takes the largest `ackMs` of the last 10 seconds (in-flight responses included) and writes `slow` to presence when the verdict flips; `selectIsHostSlow` just reads the current host's flag. So the host decides "slow" at the first check after the wait exceeds the threshold, and "not slow" about 10 seconds after the last slow ack — presence delivery comes on top of both, and since the flag travels through the host's own upstream it arrives as late as the delay itself. Wording and UI are the consumer's choice.
-- Only adjudications whose `ackMs` exceeded `slowThresholdMs` are recorded. Each inspection is `{ requested, responsed, responsedBy, epoch, seq, snapshotBytes, ackMs }` where `responsed` is server-stamped on arrival (firebase: `logs/{groupId}/inspections/{requestId}`). `ackMs` is the host's wait from first send to commit ack; `snapshotBytes` × adjudication rate tells you whether the host's upstream bandwidth is the cause. Reading procedure: SPEC-0001 "Trouble Shooting".
+- Only adjudications whose `ackMs` exceeded `slowThresholdMs` are recorded. Each inspection is `{ requested, responsed, responsedBy, ballot, seq, snapshotBytes, ackMs }` where `responsed` is server-stamped on arrival (firebase: `logs/{groupId}/inspections/{requestId}`). `ackMs` is the host's wait from first send to commit ack; `snapshotBytes` × adjudication rate tells you whether the host's upstream bandwidth is the cause. Reading procedure: SPEC-0001 "Trouble Shooting".
 - Inspections are never pruned (a record is ~100 bytes); deleting them when a group is discarded is the consumer's data lifecycle, like `connections/`.
 - Throttling keeps the first write immediate and persists only the latest state at the end of each window; `flushOn` actions persist immediately; `unsubscribe` starts a pending write before disconnecting (it does not wait for the ack). Restore replays the responded requests after the snapshot, so a staler snapshot only means more replay. The cost: `fire: 'persisted'` listeners fire up to `throttleMs` later (hence the limit below half the 30s drop timeout), and the dual-host window widens by the same amount. Keep it off until inspections show a reason.
 

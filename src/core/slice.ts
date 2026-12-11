@@ -24,7 +24,7 @@ export type PendingRequest = {
   /** serverNow() 基準の裁定時刻 (ADR-0008)。responsedBy とセットで付く */
   responsed?: number
   /** host の裁定印 (ADR-0002)。responsedBy とセットで付く */
-  epoch?: number
+  ballot?: number
   seq?: number
   action: {
     type: string

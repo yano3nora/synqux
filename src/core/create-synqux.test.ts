@@ -55,11 +55,11 @@ describe('createSynqux (end-to-end)', () => {
     expect(a.store.getState().game.log).toEqual(['increment:1'])
     expect(b.store.getState().game.log).toEqual(['increment:1'])
 
-    // 裁定は host (b) が行い、(epoch, seq) が焼き込まれている
+    // 裁定は host (b) が行い、(ballot, seq) が焼き込まれている
     const requests = hub.inspect.requests(GROUP_ID)
     expect(requests).toHaveLength(1)
     expect(requests[0]?.responsedBy).toBeDefined()
-    expect(requests[0]?.epoch).toBe(1)
+    expect(requests[0]?.ballot).toBe(1)
     expect(requests[0]?.seq).toBe(1)
 
     // 受理 request ごとに snapshot が永続化される (ordering はカウンタ + 直近窓)

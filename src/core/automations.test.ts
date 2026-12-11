@@ -455,7 +455,7 @@ describe('automations 多段依存チェーン', () => {
     const c = createHubClient(hub, { automations: stepChain() })
 
     // b だけ step-2 の裁定が届かない (バックグラウンドタブの適用遅延の模擬)。
-    // step-1 は届いているので、b は epoch 1 を観測済みのまま遅れて昇格する
+    // step-1 は届いているので、b は ballot 1 を観測済みのまま遅れて昇格する
     const delayed = hub.faults.delay({
       requestId: '000000000002',
       to: 'peer-2',
@@ -502,13 +502,13 @@ describe('automations 多段依存チェーン', () => {
     // (観測済み敗者の正当な再裁定とは区別する。ADR-0010 Decision 1)
     const current = hub.inspect.requests(GROUP_ID)[1]
     expect({
-      epoch: current?.epoch,
+      ballot: current?.ballot,
       seq: current?.seq,
       responsedBy: current?.responsedBy,
       responsed: current?.responsed,
       result: current?.result,
     }).toEqual({
-      epoch: frozen.epoch,
+      ballot: frozen.ballot,
       seq: frozen.seq,
       responsedBy: frozen.responsedBy,
       responsed: frozen.responsed,

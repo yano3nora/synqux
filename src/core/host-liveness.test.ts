@@ -177,10 +177,10 @@ describe('host liveness heartbeat + observer demote', () => {
 
     const persisted = parseSnapshotPayload(hub.inspect.snapshot(GROUP_ID)!)
     expect(persisted.ordering).toMatchObject({ appliedSeq: 1 })
-    expect(persisted.ordering.epoch).toBeGreaterThan(0)
+    expect(persisted.ordering.ballot).toBeGreaterThan(0)
 
     const accepted = await frozenHost.saveSnapshot(GROUP_ID, 'zombie', {
-      epoch: persisted.ordering.epoch - 1,
+      ballot: persisted.ordering.ballot - 1,
       appliedSeq: Number.MAX_SAFE_INTEGER,
     })
     expect(accepted).toBe(false)

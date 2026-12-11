@@ -13,7 +13,7 @@
 
 ### Trust model
 
-synqux は、consumer が認証・認可した**協調的な非敵対クライアント**間の同期を対象とする。改造クライアント、チート、transport データの直接改ざんに対する耐性は提供しない (ADR-0009)。書き込み権限を持つ端末は request / response / `(epoch, seq)` / snapshot / presence を偽造できるため、敵対クライアントを想定する用途では client-host 型を採用せず、信頼できるサーバで判定・採番・永続化すること。
+synqux は、consumer が認証・認可した**協調的な非敵対クライアント**間の同期を対象とする。改造クライアント、チート、transport データの直接改ざんに対する耐性は提供しない (ADR-0009)。書き込み権限を持つ端末は request / response / `(ballot, seq)` / snapshot / presence を偽造できるため、敵対クライアントを想定する用途では client-host 型を採用せず、信頼できるサーバで判定・採番・永続化すること。
 
 ただし、room 外からの読み書きや情報漏えいを防ぐアクセス制御まで不要になるわけではない。Firebase Authentication、room membership に基づく Security Rules、group 終了時のデータ削除は consumer の責務とする。`demo/database.rules.json` の全 read/write 許可は emulator 専用であり、本番へ流用しない。
 
@@ -39,12 +39,16 @@ synqux は、consumer が認証・認可した**協調的な非敵対クライ�
     - host は「未適用の裁定済み request が残る間」と「自分の appliedSeq が耐久化済み水位 (snapshot fence) より遅れている間」は裁定しない (直列裁定ゲート + catch-up barrier、ADR-0029)。水位は昇格直後に snapshot を読み直して確定し、fence 購読で最新に保つ。裁定の書き込みは観測済み response との CAS で、他 host の確定済み裁定は置換できず、棄却時は返された現在値を採用する
     - → host 不在・migration 中に届いた request も、誰かが host に昇格した時点で処理される。キュー処理のような排他制御を分散環境で実現している
 - **順序保証 (host 採番 seq)** — `src/core/ordering.ts`, `src/core/create-synqux.ts` (`responseListener`)
-    - transport のイベント順序も request id (端末時計) も信頼せず、host が裁定時に連番 `(epoch, seq)` を封筒へ焼き込む。全端末は「appliedSeq + 1 の seq を適用する」規則で適用順を線形化する。同一 seq の衝突 (dual-host 窓) は (epoch 降順, responsedBy 辞書順降順) の決定的 tiebreak で全端末が同じ勝者に合意する
+    - transport のイベント順序も request id (端末時計) も信頼せず、host が裁定時に連番 `(ballot, seq)` を封筒へ焼き込む。全端末は「appliedSeq + 1 の seq を適用する」規則で適用順を線形化する。同一 seq の衝突 (dual-host 窓) は (ballot 降順, responsedBy 辞書順降順) の決定的 tiebreak で全端末が同じ勝者に合意する
+    - **ballot の意味**: ballot は、裁定の試行ごとに進む番号である。host は、自分の ballot が観測した最大以下なら「観測した最大 + 1」を取る。自分の裁定が保存されると自分も観測するので、次の裁定で進む。host の任期の番号ではないので、host が替わらなくても進む
+        - host の交代は、`responsedBy` の変化で読む
+        - 役割は 3 つである。同じ seq の勝者の決定、負けた request の再裁定の判定、snapshot の巻き戻しの防止
+        - `docs/` の ADR と TASK は、この番号を旧名の `epoch` で書いている
     - **任期の境界**: host は、裁定した任期が続いているときだけ respond を送る
         - 再送の待機中や ack 待ち中に降格を観測したら、凍結済みの response を送らずに捨てる。request は、その時点の host が裁定し直す
-        - 送信を放棄した裁定をやり直すときは、新しい epoch を取る。理由: 放棄した response は、ack が失われただけで保存済みのことがある。同じ `(epoch, seq)` でやり直すと、CAS が再送とみなして保存済みの裁定を上書きする
+        - 送信を放棄した裁定をやり直すときは、新しい ballot を取る。理由: 放棄した response は、ack が失われただけで保存済みのことがある。同じ `(ballot, seq)` でやり直すと、CAS が再送とみなして保存済みの裁定を上書きする
         - seq の発行の取り消しは、その seq が現在の発行と同じときだけ行う。理由: 前の任期の respond が遅れて棄却されても、新しい任期の発行を取り消さない
-        - session の終了も任期の終わりである。host は未適用の seq の発行を捨て、次の裁定で新しい epoch を取る。理由: 裁定 fork は session が替わると送信を放棄するので、発行を残すと次の session の裁定が止まる
+        - session の終了も任期の終わりである。host は未適用の seq の発行を捨て、次の裁定で新しい ballot を取る。理由: 裁定 fork は session が替わると送信を放棄するので、発行を残すと次の session の裁定が止まる
         - session の開始では、request の added の重複判定を初期化する。理由: 前の session で受け取った未適用の request を、次の session の購読で受け取り直す
     - → 到着順がバラついても全端末の適用順は host 基準で一致する。封筒に焼かれた seq 自体が「実際に適用された順序」の ground truth (requests export を seq 順に並べれば適用列が復元できる)
 - **reducer の作り方 (validation = result)** — `src/core/results.ts` (`withDefaultResult` / `withErrorResult` / `generateResult`)
@@ -53,7 +57,7 @@ synqux は、consumer が認証・認可した**協調的な非敵対クライ�
     - dev の決定性検出網は host の試し実行後の synced と実適用後の synced を比較し、不一致時は最初に分岐した path と expected / actual 値を出力する。`synquxRestored` による全量置換時と unsubscribe 時は、古い state を土台に控えた expected を破棄する
     - → 成否判定器は reducer ただ一つ。host / client / 同期なし (standalone) でロジックが分岐せず、reducer さえ堅牢なら同期しても壊れない
 - **snapshot と restore** — `src/core/snapshot.ts`, `src/core/create-synqux.ts` (`subscribe` / `persistSnapshot`)
-    - host は request を 1 件処理するたびに synced state 全体を canonical JSON の封筒で永続化する (封筒には順序状態 = epoch / appliedSeq / 直近適用窓も載る)。ack 後、適用窓の外 (`seq < appliedSeq - 200`) を fire-and-forget で prune する (ADR-0005)。復帰端末は snapshot を復元してから残存 requests を全量購読し、適用済み分は seq で破棄して追いつく
+    - host は request を 1 件処理するたびに synced state 全体を canonical JSON の封筒で永続化する (封筒には順序状態 = ballot / appliedSeq / 直近適用窓も載る)。ack 後、適用窓の外 (`seq < appliedSeq - 200`) を fire-and-forget で prune する (ADR-0005)。復帰端末は snapshot を復元してから残存 requests を全量購読し、適用済み分は seq で破棄して追いつく
     - **保存の間引き** (ADR-0030): `createSynqux({ snapshot: { throttleMs, flushOn } })` で保存を window 内 1 回へ間引ける (既定は間引かない)。snapshot と respond は同じ socket を FIFO で流れるため、snapshot が大きく裁定が頻繁な group では host の上りに snapshot が積み上がり、respond が後ろに並んで全端末の反映が遅れる。間引きは「保存 + 後処理 (watermark / prune)」を 1 run として leading + trailing で行い、後処理は commit した run の orderingState でのみ走る。unsubscribe は保留分を flush してから切断する。有効化の判断は inspections (下記) で行う
     - **host の遅延の通知**: host は respond の ack 待ち時間を `ackMs` として測る。区間は、respond の最初の送信から commit の ack までである
         - host は health timer で、直近 10 秒の `ackMs` の最大値を 1 秒ごとに見る。ack を待っている respond の経過時間も含める
@@ -66,10 +70,10 @@ synqux は、consumer が認証・認可した**協調的な非敵対クライ�
         - `slow` の書き込みも host の上りを通る。警告は遅延と同じだけ遅れて届く
         - `slow` だけの peer の変更では、host は checkpoint を再評価しない。理由: 上りが詰まっている host が、snapshot の保存を増やす
     - **裁定到達の調査記録 (inspections)**: host は、`ackMs` が `slowThresholdMs` を超えた裁定だけを `transport.inspectResponse` で残す。契約 19 である
-        - 記録は `{ requested, responsedBy, epoch, seq, snapshotBytes, ackMs }` で、adapter が `responsed` をサーバ採番で付ける
+        - 記録は `{ requested, responsedBy, ballot, seq, snapshotBytes, ackMs }` で、adapter が `responsed` をサーバ採番で付ける
         - 正常な裁定は残さない。理由: 遅い裁定が大量の記録に埋もれる
         - 既定は on で、`inspections: false` で omit する。correctness には使わない
-    - snapshot 保存は `(epoch, appliedSeq)` の辞書順 fence で原子的に条件書き込みし、旧 host の遅延書き込みを棄却して保存地点の単調性を保証する (ADR-0011)
+    - snapshot 保存は `(ballot, appliedSeq)` の辞書順 fence で原子的に条件書き込みし、旧 host の遅延書き込みを棄却して保存地点の単調性を保証する (ADR-0011)
     - restore は ordering の適用窓・適用済み id 集合を snapshot の内容で完全置換し、残存する未適用の裁定済み envelope を再評価する
     - subscribe 初期化は transactional に行う。途中失敗時は開始済みの presence・購読・Redux session を逆順に cleanup して元の error を rethrow し、同じ instance で再 subscribe できる状態へ戻す。並行初期化は最初の await 前に拒否する
     - **初回購読 barrier** (ADR-0021 Decision 1): transport の初回一括配送完了 (`onReady`、契約 12) と backlog の適用完了を有界に待ってから `'live'` へ遷移し、automations / host-liveness もその後に起動する。live の意味論は「barrier までに観測した裁定列を適用済み」(耐久化済み・正史確定までは主張しない)。onReady 未対応 adapter は timeout で従来挙動へ縮退する
@@ -91,7 +95,7 @@ client                      firebase                     host
   |                            |--- child_added ---------->|
   |                            |     (requestListenerMiddleware)
   |                            |     rootReducer で成否判定    |
-  |                            |<-- respondRequest ---------|  result/(epoch,seq)/responsedBy 付与
+  |                            |<-- respondRequest ---------|  result/(ballot,seq)/responsedBy 付与
   |                            |<-- updateGameState --------|  snapshot 永続化
   |<-- child_changed ----------|                           |
   |  (responseListenerMiddleware)                          |
@@ -100,14 +104,14 @@ client                      firebase                     host
 
 ### 不変条件 (これが破れたらバグ)
 
-1. game state を書き換える action は、必ず request → response → dispatch の経路を通る (`meta.requestedBy` 付与済み action のみ素通し)。response 後の action には envelope と同じ `responsedBy / responsed / epoch / seq` を載せ、host の試し実行にも同値を注入する
+1. game state を書き換える action は、必ず request → response → dispatch の経路を通る (`meta.requestedBy` 付与済み action のみ素通し)。response 後の action には envelope と同じ `responsedBy / responsed / ballot / seq` を載せ、host の試し実行にも同値を注入する
 2. 各 request は全端末で**高々 1 回**適用される
 3. 適用順序は全端末で host の採番した seq 順に一致する
 4. snapshot 封筒の `ordering` (appliedSeq / 直近適用窓) はその時点の適用履歴と一致する
 
 ### 設計上の割り切り
 
-- **dual-host 窓での適用列の一時分岐はあり得る** (ADR-0002)。fencing (epoch) の役割は分岐の防止ではなく「収束先の決定」であり、完全防止は consensus を要するためクライアントホスト型の割り切りとする。分岐の実害は敗者再裁定と冪等 action 設計で吸収する
+- **dual-host 窓での適用列の一時分岐はあり得る** (ADR-0002)。fencing (ballot) の役割は分岐の防止ではなく「収束先の決定」であり、完全防止は consensus を要するためクライアントホスト型の割り切りとする。分岐の実害は敗者再裁定と冪等 action 設計で吸収する
 - **push 失敗・切断による取りこぼしは依然あり得る**ため「タイマー等で 1 度しか発火しない action」は禁止。state 監視で retry するか、ユーザ操作で dispatch させる作りにする (v1 の「遅延 request の意図的ドロップ」は seq 化で消滅したが、この一般則は残る)
 - **log 専用の error result (`result.type === 'error' && message なし`) の request は dispatch せず `console.error` へ流す** (連打・遅延で弾かれた操作の通知はノイズのため)。result の通知チャネルは message (UI 表示、表示は consumer 責務) と log (console 出力、synqux が targets 準拠で出力) の 2 系統 (ADR-0008)
 
@@ -129,14 +133,14 @@ tutorial は instance の `synqux.unsubscribe()` で現在の購読を破棄し�
 | transport のイベント順序 (added の到着順) が信頼できない | host 採番の seq に全端末が追従 (ADR-0002) | `src/core/create-synqux.ts` / `src/core/ordering.ts` |
 | added の重複配送 (遅延後に重複) | 同一 request id の added を `acceptAdded` ガードで破棄 | `src/core/ordering.ts` / 受信ルーティング |
 | restore 時に裁定済み request が added で届く | changed 相当として振り分け | `src/core/create-synqux.ts` (受信ルーティング) |
-| dual-host 窓で異なる request が同一 seq を得る | (epoch 降順, responsedBy 辞書順降順) の決定的 tiebreak + 敗者は host が新 seq で再裁定 | `src/core/create-synqux.ts`、再現テスト: `src/core/characterization.test.ts` |
+| dual-host 窓で異なる request が同一 seq を得る | (ballot 降順, responsedBy 辞書順降順) の決定的 tiebreak + 敗者は host が新 seq で再裁定 | `src/core/create-synqux.ts`、再現テスト: `src/core/characterization.test.ts` |
 | ① 順序記録の二重記録 (v1 の revisions 二重追記): host の response ack 遅延時に記録が競合する | snapshot へ載せる順序状態を ack await の**前**に評価固定 (Phase 1 で修正、seq 版でも継続) | `src/core/create-synqux.ts` (host 裁定 fork)、再現テスト: `src/core/characterization.test.ts` |
 | ② clock skew による request の取りこぼし (v1 の isDelayed ドロップ) | **seq 化で機構ごと根絶** (Phase 3 / ADR-0002)。順序が request id と無関係になり、遅配 request は次の seq を貰って普通に適用される | 反転テスト: `src/core/characterization.test.ts` |
 | ①′ responseListener の二重 dispatch 窓: check-then-act (isApplied チェック → dispatch → await → markApplied) の窓に同一 changed の同時二重配送が入ると二重適用され、**非冪等 action が静かに壊れる** | dispatch 直前に同期的な処理中ガード (`ordering.beginProcessing`) を立て、markApplied 後 finally で解放 (synqux Phase 1 で修正)。失敗時は解放して再配送での retry 余地を残す | `src/core/create-synqux.ts` (responseListener) / `src/core/ordering.ts`、再現テスト: `src/core/characterization.test.ts` |
 | response 永久欠落 / dual-host 早期適用による seq gap | sync health で検知し、requests 再購読 → snapshot restore を 1 巡。失敗時だけ unrecoverable を通知 (ADR-0004) | `src/core/create-synqux.ts`、再現テスト: `src/core/recovery.test.ts` |
 | respondRequest の失敗 / ack 喪失・saveSnapshot の失敗 | response 封筒を裁定時に凍結し ack まで同一内容を再送。snapshot 失敗は log のみで prune をスキップし、確定済み response を上書きしない (ADR-0010) | `src/core/create-synqux.ts` (`spawnHostFork`)、再現テスト: `src/core/host-adjudication.test.ts` |
 | 適用が遅れた端末 (裁定 changed が未着) の host 昇格による確定済み response の上書き・使用済み seq の再発行 | `respondRequest` を観測済み response との CAS (契約 18) にして置換を storage で拒否し、棄却時は返された現在値で追いつく (read-back)。昇格した host は耐久化済み水位に追いつくまで裁定しない (catch-up barrier)。水位は sync health の gap 証拠にも数える (ADR-0029) | `src/core/create-synqux.ts` (`spawnHostFork` / health) / transport adapter、再現テスト: `src/core/automations.test.ts` (多段依存チェーン) / `src/core/host-adjudication.test.ts` |
-| 旧 host の遅延 saveSnapshot による保存済み snapshot の巻き戻し | `(epoch, appliedSeq)` 辞書順 fence の条件付き書き込みで棄却し、fenced-out 時は prune もスキップ (ADR-0011) | `src/core/create-synqux.ts` / transport adapter、再現テスト: `src/core/snapshot-fencing.test.ts` |
+| 旧 host の遅延 saveSnapshot による保存済み snapshot の巻き戻し | `(ballot, appliedSeq)` 辞書順 fence の条件付き書き込みで棄却し、fenced-out 時は prune もスキップ (ADR-0011) | `src/core/create-synqux.ts` / transport adapter、再現テスト: `src/core/snapshot-fencing.test.ts` |
 | requests の無限成長 | snapshot ack 後、既存仕様ですでに破棄対象となる適用窓の外だけを host が prune (ADR-0005) | `src/core/create-synqux.ts` / transport adapter、再現テスト: `src/core/retention.test.ts` |
 | 購読の黙殺死 (permission denied 等で transport 購読が打ち切られても core が正常と誤認する) | transport 契約 8 の `onError` で検知し `unrecoverable` を提示。自動リトライせず unsubscribe → 再 subscribe の判断を consumer に委ねる (ADR-0012) | `src/core/create-synqux.ts` / transport adapter、再現テスト: `src/core/transport-failure.test.ts` |
 | offline 起動で `subscribe()` が無期限ハングする | `subscribe` / transport `connect` の `signal?: AbortSignal` で consumer が中断できる (省略時は無期限待機 = 復帰時に無操作で接続)。abort は presence を残さず rollback (ADR-0012) | `src/core/create-synqux.ts` / `src/firebase/index.ts`、再現テスト: `src/core/transport-failure.test.ts` |
@@ -162,7 +166,7 @@ NOTE: `markApplied` を dispatch **前**へ前倒しする案は不可 (dispatch
 | 分類 | 寿命・リセット | 現在の該当 (create-synqux.ts) |
 | --- | --- | --- |
 | **instance 寿命** | `createSynqux()` から破棄まで。リセットしない | `waker` / `hostForkActive` / `hashSequence` / `lastNotifiedPhase` (phase 通知 dedup) / `session` 参照・`subscribing`・`teardownInFlight` (subscribe 排他) / `evaluateAutomationsAfterApply` (session 開始時に差し替え) |
-| **group 進行** | session を**跨いで持ち越す** (`ordering` は snapshot restore で置換、`lastPrunedBeforeSeq` は単調に持ち越すのみ) | `ordering` (appliedSeq / epoch / 適用窓 / added dedup) / `lastPrunedBeforeSeq`。同一 group への再 subscribe で「どこまで適用済みか」を保持するために必須 — この持ち越しゆえに**同一 instance の別 groupId 再 subscribe は非サポート** (subscribe の JSDoc、checkpoint は `observedSyncEvidence` ガードで書き込み事故だけを防ぐ) |
+| **group 進行** | session を**跨いで持ち越す** (`ordering` は snapshot restore で置換、`lastPrunedBeforeSeq` は単調に持ち越すのみ) | `ordering` (appliedSeq / ballot / 適用窓 / added dedup) / `lastPrunedBeforeSeq`。同一 group への再 subscribe で「どこまで適用済みか」を保持するために必須 — この持ち越しゆえに**同一 instance の別 groupId 再 subscribe は非サポート** (subscribe の JSDoc、checkpoint は `observedSyncEvidence` ガードで書き込み事故だけを防ぐ) |
 | **session 寿命** | `SubscriptionSession.syncState` が所有し、session 破棄と同時に不可達 | `SessionSyncState`: replay 印 / barrier 通過フラグ / 同期証拠 / persisted watermark / persisted effect queue (timer だけ teardown で資源解放) / standalone persisted queue / checkpoint 走行中フラグ / 決定性検出の試し実行控え |
 
 判定基準: 「次の session に持ち越すと嘘になる情報」は session 寿命 (再導出可能なキャッシュ・配送経路の印・in-flight ガード)。「持ち越さないと二重適用・再送を起こす情報」は group 進行。「どちらでもない機構部品」だけが instance 寿命。
@@ -203,7 +207,7 @@ requests / game state の export があれば、端末ログなしで大半を�
 1. **requests export と state export を取る** (`requests/{gameId}` と `games/{gameId}`。state は JSON 文字列として格納されている点に注意)
 2. **まず requestedBy / responsedBy を見る**: 誰が操作し、誰が host だったか。複数プレイヤー交錯説・host migration の有無はここで数分で判定できる。`requested` と `responsed` (いずれも serverNow 基準、ADR-0008) の差で「依頼から裁定までの遅延」も export だけで確認できる。ただしこの `responsed` は host 側の裁定時刻で、**socket の待ちを含まない**。反映遅延の調査は次の inspections を使う
 3. **封筒の `seq` を実適用順の正として使う**: push id 順や export の並びは信頼しない。seq 順で action を replay し、最終 state と一致するか確認する (一致すれば「記録された action が記録された順に 1 回ずつ適用された」ことが確定する)
-4. **異常データの照合**: 同一 seq の複数 request (→dual-host 窓。epoch/responsedBy で勝者を判定)、responsedBy が無い request (→host 不在で滞留)、`result.type` を確認する
+4. **異常データの照合**: 同一 seq の複数 request (→dual-host 窓。ballot/responsedBy で勝者を判定)、responsedBy が無い request (→host 不在で滞留)、`result.type` を確認する
 5. **ユーザ報告と突き合わせる**: UI は controlled で楽観更新なしのため、「画面に見えていた state」=「その端末の同期済み state」。request の payload は「ユーザが物理的に操作した対象」そのものなので、操作列から意図を復元できる
 
 ### 反映遅延の調査: inspections の読み方 (ADR-0030)

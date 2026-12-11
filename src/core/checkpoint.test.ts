@@ -50,9 +50,9 @@ describe('snapshot checkpoint (ADR-0021 Decision 4)', () => {
     await subscribing
     await settle()
 
-    // hosting epoch を確立してから保存するため epoch は観測最大 (1) を跨ぐ
+    // hosting ballot を確立してから保存するため ballot は観測最大 (1) を跨ぐ
     expect(hub.inspect.snapshotFence(GROUP_ID)).toEqual({
-      epoch: 2,
+      ballot: 2,
       appliedSeq: 1,
     })
     const snapshot = parseSnapshotPayload(hub.inspect.snapshot(GROUP_ID)!)
@@ -80,7 +80,7 @@ describe('snapshot checkpoint (ADR-0021 Decision 4)', () => {
 
     expect(b.store.getState().game.count).toBe(1)
     expect(hub.inspect.snapshotFence(GROUP_ID)).toEqual({
-      epoch: 2,
+      ballot: 2,
       appliedSeq: 1,
     })
   })
@@ -99,7 +99,7 @@ describe('snapshot checkpoint (ADR-0021 Decision 4)', () => {
     await settle(50)
 
     expect(hub.inspect.snapshotFence(GROUP_ID)).toEqual({
-      epoch: 2,
+      ballot: 2,
       appliedSeq: 1,
     })
   })
@@ -120,14 +120,14 @@ describe('snapshot checkpoint (ADR-0021 Decision 4)', () => {
     expect(hub.inspect.snapshotFence(GROUP_ID)).toBeNull()
   })
 
-  it('durable fence と同値なら保存しない (epoch を無駄に進めない)', async () => {
+  it('durable fence と同値なら保存しない (ballot を無駄に進めない)', async () => {
     const hub = createMemoryHub()
     const first = createHubClient(hub)
     await first.sync.subscribe({ store: first.store, groupId: GROUP_ID })
     first.store.dispatch({ type: 'game/increment', payload: 1 })
     await settle()
     expect(hub.inspect.snapshotFence(GROUP_ID)).toEqual({
-      epoch: 1,
+      ballot: 1,
       appliedSeq: 1,
     })
     await first.sync.unsubscribe()
@@ -139,7 +139,7 @@ describe('snapshot checkpoint (ADR-0021 Decision 4)', () => {
     await settle()
 
     expect(hub.inspect.snapshotFence(GROUP_ID)).toEqual({
-      epoch: 1,
+      ballot: 1,
       appliedSeq: 1,
     })
   })
@@ -166,7 +166,7 @@ describe('snapshot checkpoint (ADR-0021 Decision 4)', () => {
     await settle(10)
 
     expect(hub.inspect.snapshotFence(GROUP_ID)).toEqual({
-      epoch: 2,
+      ballot: 2,
       appliedSeq: 1,
     })
   })
@@ -196,7 +196,7 @@ describe('snapshot checkpoint (ADR-0021 Decision 4)', () => {
     await settle()
 
     expect(hub.inspect.snapshotFence(GROUP_ID)).toEqual({
-      epoch: 2,
+      ballot: 2,
       appliedSeq: 1,
     })
     held.release()

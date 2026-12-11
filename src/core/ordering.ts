@@ -9,7 +9,8 @@ import type { RequestEnvelope } from './types.js'
  *
  * 状態は 3 つ:
  * - appliedSeq: ここまでの seq を適用済み (全端末の適用規則は「appliedSeq+1 を適用」)
- * - epoch: 自分が host として裁定するときの世代番号 (fencing)
+ * - ballot: 裁定の試行ごとに進む番号 (fencing)。host の任期の番号ではない。
+ *   host が替わらなくても進む。host の交代は responsedBy の変化で読む
  * - 直近適用窓 (seq → request id): restore 後に「過去の正史」と「dual-host の
  *   敗者 (再裁定待ち)」を区別するための有限記録
  */
@@ -18,7 +19,7 @@ import type { RequestEnvelope } from './types.js'
 export const APPLIED_WINDOW_SIZE = 200
 
 export type OrderingState = {
-  epoch: number
+  ballot: number
   appliedSeq: number
   /** 直近 APPLIED_WINDOW_SIZE 件の { seq: requestId } */
   applied: Record<number, RequestEnvelope['id']>
@@ -28,8 +29,8 @@ export type Ordering = {
   /**
    * snapshot の正史へ復元する (TASK-260719):
    * - appliedSeq / appliedWindow / appliedIds: snapshot で完全置換
-   * - maxSeenEpoch: fencing を後退させないよう観測最大を維持
-   * - myEpoch: beginHosting の世代、myIssuedSeq / maxObservedSeq: 発行高水位・観測最大として維持
+   * - maxSeenBallot: fencing を後退させないよう観測最大を維持
+   * - myBallot: beginHosting の番号、myIssuedSeq / maxObservedSeq: 発行高水位・観測最大として維持
    * - seenAddedIds: 再購読の責務、processing: 同期的処理ガードとして維持
    */
   restore(state: OrderingState): void
@@ -37,10 +38,10 @@ export type Ordering = {
   /**
    * 新規 session の起点として順序状態を初期化する (subscribe の seedSynced 用)。
    * restore が同一購読中の snapshot 回復用に維持する transient 群
-   * (seenAddedIds / myIssuedSeq / maxObservedSeq / myEpoch / processing) も含めて初期値へ戻す —
+   * (seenAddedIds / myIssuedSeq / maxObservedSeq / myBallot / processing) も含めて初期値へ戻す —
    * 引き継ぐと synced 復帰時の backlog replay が added guard で破棄されたり、
    * 発行高水位の残留 (hasPendingIssue) で host 裁定が詰まる。
-   * maxSeenEpoch だけは維持する (fencing を後退させない)
+   * maxSeenBallot だけは維持する (fencing を後退させない)
    */
   reset(): void
 
@@ -52,12 +53,13 @@ export type Ordering = {
   /** 観測済み最大 seq と自分の発行高水位の max (gap 検知・購読 barrier の目標)。ADR-0029 */
   maxSeenSeq(): number
 
-  /** 受信 envelope の裁定印を報告する (epoch/seq の観測最大値の追跡) */
-  observe(stamp: { epoch?: number; seq?: number }): void
+  /** 受信 envelope の裁定印を報告する (ballot/seq の観測最大値の追跡) */
+  observe(stamp: { ballot?: number; seq?: number }): void
 
   /**
-   * host として裁定を始める。観測済み最大 epoch を跨ぐ世代番号を確定して返す
-   * (すでに自 epoch が最大なら維持)。transport に原子カウンタは要求しない —
+   * host として裁定を始める。観測済み最大 ballot を跨ぐ番号を確定して返す
+   * (すでに自 ballot が最大なら維持)。自分の裁定の封筒も観測に入るので、
+   * 裁定が保存されるたびに次の ballot は進む。transport に原子カウンタは要求しない —
    * 衝突時の決定性は responsedBy tiebreak が担う (ADR-0002 Decision 2)
    */
   beginHosting(): number
@@ -82,15 +84,15 @@ export type Ordering = {
   retractIssue(seq: number): void
 
   /**
-   * 次の裁定で、必ず新しい epoch を取らせる。送信を放棄した裁定をやり直すときに使う。
+   * 次の裁定で、必ず新しい ballot を取らせる。送信を放棄した裁定をやり直すときに使う。
    * 放棄した response は、ack が失われただけで保存済みのことがある。同じ
-   * (epoch, seq) でやり直すと、CAS が再送とみなして保存済みの裁定を上書きする。
-   * epoch を変えれば CAS は棄却し、保存済みの裁定が read-back で採用される
+   * (ballot, seq) でやり直すと、CAS が再送とみなして保存済みの裁定を上書きする。
+   * ballot を変えれば CAS は棄却し、保存済みの裁定が read-back で採用される
    */
-  renewEpoch(): void
+  renewBallot(): void
 
   /**
-   * session の終了時に、未適用の発行を捨てる。次の裁定では新しい epoch を取らせる。
+   * session の終了時に、未適用の発行を捨てる。次の裁定では新しい ballot を取らせる。
    * 裁定 fork は、session が替わると送信を放棄し、ordering に触らない。ここで
    * 捨てないと、発行が次の session に残り、host の裁定が止まる
    */
@@ -135,8 +137,8 @@ export type Ordering = {
 
 export const createOrdering = (): Ordering => {
   let appliedSeq = 0
-  let myEpoch: number | null = null
-  let maxSeenEpoch = 0
+  let myBallot: number | null = null
+  let maxSeenBallot = 0
   /** 観測済み最大 seq (他 host の裁定を含む)。gap の証拠なので retract で消さない */
   let maxObservedSeq = 0
   /** 自分の発行高水位。retractIssue はこれだけを戻す (ADR-0029) */
@@ -163,10 +165,10 @@ export const createOrdering = (): Ordering => {
     }
   }
 
-  const renewEpoch = (): void => {
-    if (myEpoch !== null) {
-      maxSeenEpoch = Math.max(maxSeenEpoch, myEpoch)
-      myEpoch = null
+  const renewBallot = (): void => {
+    if (myBallot !== null) {
+      maxSeenBallot = Math.max(maxSeenBallot, myBallot)
+      myBallot = null
     }
   }
 
@@ -174,13 +176,13 @@ export const createOrdering = (): Ordering => {
     /**
      * snapshot の正史へ復元する (TASK-260719):
      * - appliedSeq / appliedWindow / appliedIds: snapshot で完全置換
-     * - maxSeenEpoch: fencing を後退させないよう観測最大を維持
-     * - myEpoch: beginHosting の世代、myIssuedSeq / maxObservedSeq: 発行高水位・観測最大として維持
+     * - maxSeenBallot: fencing を後退させないよう観測最大を維持
+     * - myBallot: beginHosting の番号、myIssuedSeq / maxObservedSeq: 発行高水位・観測最大として維持
      * - seenAddedIds: 再購読の責務、processing: 同期的処理ガードとして維持
      */
     restore(state) {
       appliedSeq = state.appliedSeq
-      maxSeenEpoch = Math.max(maxSeenEpoch, state.epoch)
+      maxSeenBallot = Math.max(maxSeenBallot, state.ballot)
       appliedWindow.clear()
       appliedIds.clear()
 
@@ -192,7 +194,7 @@ export const createOrdering = (): Ordering => {
 
     reset() {
       appliedSeq = 0
-      myEpoch = null
+      myBallot = null
       maxObservedSeq = 0
       myIssuedSeq = 0
       appliedWindow.clear()
@@ -207,7 +209,7 @@ export const createOrdering = (): Ordering => {
         applied[seq] = id
       }
 
-      return { epoch: myEpoch ?? maxSeenEpoch, appliedSeq, applied }
+      return { ballot: myBallot ?? maxSeenBallot, appliedSeq, applied }
     },
 
     appliedSeq() {
@@ -219,8 +221,8 @@ export const createOrdering = (): Ordering => {
     },
 
     observe(stamp) {
-      if (stamp.epoch !== undefined) {
-        maxSeenEpoch = Math.max(maxSeenEpoch, stamp.epoch)
+      if (stamp.ballot !== undefined) {
+        maxSeenBallot = Math.max(maxSeenBallot, stamp.ballot)
       }
       if (stamp.seq !== undefined) {
         maxObservedSeq = Math.max(maxObservedSeq, stamp.seq)
@@ -228,21 +230,21 @@ export const createOrdering = (): Ordering => {
     },
 
     beginHosting() {
-      // 自分より新しい世代を観測していたら、その世代を跨いで自分の世代を進める。
+      // 自分の ballot 以上を観測していたら、それを跨いで自分の ballot を進める。
       // 初回昇格・migration 直後・dual-host 窓からの復帰がすべてこの 1 行に畳まれる
-      if (myEpoch === null || myEpoch <= maxSeenEpoch) {
-        myEpoch = maxSeenEpoch + 1
+      if (myBallot === null || myBallot <= maxSeenBallot) {
+        myBallot = maxSeenBallot + 1
       }
 
-      return myEpoch
+      return myBallot
     },
 
-    renewEpoch,
+    renewBallot,
 
     abandonIssue() {
       if (myIssuedSeq > appliedSeq) {
         myIssuedSeq = appliedSeq
-        renewEpoch()
+        renewBallot()
       }
     },
 
@@ -279,7 +281,7 @@ export const createOrdering = (): Ordering => {
       applied[seq] = id
 
       return {
-        epoch: myEpoch ?? maxSeenEpoch,
+        ballot: myBallot ?? maxSeenBallot,
         appliedSeq: Math.max(appliedSeq, seq),
         applied,
       }

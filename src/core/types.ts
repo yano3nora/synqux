@@ -6,7 +6,7 @@ import type { Action } from '@reduxjs/toolkit'
  * 将来の wire format 変更時に新旧混在を「検出して明示的に拒否」するためのフィールド
  * (ADR-0001 Decision 10)。互換性のない変更を入れるときは必ず increment すること
  */
-export const SYNQUX_SCHEMA_VERSION = 3
+export const SYNQUX_SCHEMA_VERSION = 4
 
 export type Unsubscribe = () => void
 
@@ -134,8 +134,8 @@ export type SynquxActionMeta = {
   /** transport サーバ基準の裁定時刻。診断専用 */
   responsed?: number
 
-  /** 裁定した host 世代番号。同期順序の診断用 */
-  epoch?: number
+  /** 裁定の試行ごとに進む番号。同期順序の診断用 */
+  ballot?: number
 
   /** host が採番した適用順連番。同期順序の診断用 */
   seq?: number
@@ -200,10 +200,11 @@ export type RequestEnvelope = {
   responsed?: number
 
   /**
-   * host の世代番号 (fencing、ADR-0002)。dual-host 窓で同一 seq が衝突したとき
-   * (epoch 降順, responsedBy 辞書順降順) の決定的 tiebreak で勝者を決める
+   * 裁定の試行ごとに進む番号 (fencing、ADR-0002)。host の任期の番号ではない。
+   * dual-host 窓で同一 seq が衝突したとき
+   * (ballot 降順, responsedBy 辞書順降順) の決定的 tiebreak で勝者を決める
    */
-  epoch?: number
+  ballot?: number
 
   /**
    * host 採番の適用順連番 (response 時に焼き込む、ADR-0002)
@@ -234,7 +235,7 @@ export type SnapshotEnvelope<TSynced> = {
    * カウンタ + 直近適用窓のみ (v1 の revisions 配列の無限成長を解消)
    */
   ordering: {
-    epoch: number
+    ballot: number
     appliedSeq: number
     /** 直近 N 件の { seq: requestId }。restore 後の正史/敗者の判別に使う */
     applied: Record<number, RequestEnvelope['id']>
@@ -250,7 +251,7 @@ export type SnapshotEnvelope<TSynced> = {
  */
 /** respondRequest が封筒へ焼く response フィールド */
 export type RespondPatch = {
-  epoch: number
+  ballot: number
   seq: number
   responsedBy: Peer['id']
   /** serverNow() 基準の裁定時刻 (ADR-0008)。そのまま封筒へ焼く */
@@ -261,9 +262,9 @@ export type RespondPatch = {
 
 /**
  * respondRequest の CAS 条件 (契約 18): caller が観測している response の
- * (epoch, seq)。未裁定として観測しているなら null
+ * (ballot, seq)。未裁定として観測しているなら null
  */
-export type RespondExpectation = { epoch: number; seq: number } | null
+export type RespondExpectation = { ballot: number; seq: number } | null
 
 /**
  * respondRequest の結果。committed: false は「保存済み response が expected と
@@ -278,31 +279,31 @@ export type RespondOutcome =
  * 契約 18 の判定 (adapter 共通の純粋関数)。stored は保存済み封筒の response 部分。
  * 1. 未裁定 (seq なし) なら expected === null のときだけ受理
  * 2. 裁定済みなら expected が保存値と一致するときだけ受理 (敗者の再裁定)
- * 3. 同一 (epoch, seq, responsedBy) の再送は冪等として受理 (ADR-0010 Decision 2)
+ * 3. 同一 (ballot, seq, responsedBy) の再送は冪等として受理 (ADR-0010 Decision 2)
  */
 export const acceptsResponse = (
-  stored: Pick<RequestEnvelope, 'epoch' | 'seq' | 'responsedBy'>,
-  patch: Pick<RespondPatch, 'epoch' | 'seq' | 'responsedBy'>,
+  stored: Pick<RequestEnvelope, 'ballot' | 'seq' | 'responsedBy'>,
+  patch: Pick<RespondPatch, 'ballot' | 'seq' | 'responsedBy'>,
   expected: RespondExpectation,
 ): boolean => {
-  if (stored.seq === undefined || stored.epoch === undefined) {
+  if (stored.seq === undefined || stored.ballot === undefined) {
     return expected === null
   }
   if (
     expected !== null &&
-    stored.epoch === expected.epoch &&
+    stored.ballot === expected.ballot &&
     stored.seq === expected.seq
   ) {
     return true
   }
   return (
-    stored.epoch === patch.epoch &&
+    stored.ballot === patch.ballot &&
     stored.seq === patch.seq &&
     stored.responsedBy === patch.responsedBy
   )
 }
 
-export type SnapshotFence = { epoch: number; appliedSeq: number }
+export type SnapshotFence = { ballot: number; appliedSeq: number }
 
 /**
  * 裁定到達の調査記録 (契約 19、ADR-0030)。host が respond の commit 後に
@@ -314,7 +315,7 @@ export type InspectionRecord = {
   /** 封筒の requested (serverNow 基準の request 登録時刻) */
   requested: number
   responsedBy: Peer['id']
-  epoch: number
+  ballot: number
   seq: number
   /** 直前に commit した snapshot payload の byte 数 (未保存なら 0)。帯域の予測用 */
   snapshotBytes: number
@@ -360,7 +361,7 @@ export type SnapshotStore = {
  *    onRemoved が発火すること (onDisconnect 相当の presence cleanup を保証する)
  * 6. connect / serverNow 以外のメソッドは connect 完了後にのみ呼ばれる。
  *    transport インスタンスは connect で指定された 1 グループに束縛される
- * 7. saveSnapshot は保存済み fence と原子的に比較し、(epoch, appliedSeq) が
+ * 7. saveSnapshot は保存済み fence と原子的に比較し、(ballot, appliedSeq) が
  *    辞書順で低い書き込みを false で棄却する。同値は冪等な再書き込みとして受理する
  * 8. 【失敗通知 (ADR-0012)】購読が回復不能に打ち切られたら (permission denied 等)、
  *    当該 handlers の onError を必ず発火すること (optional なのは caller 都合であり、
@@ -422,10 +423,10 @@ export type SnapshotStore = {
  *    sort が NaN で壊れる。残骸の物理削除は契約 11 と同じく data lifecycle
  *    (consumer 責務) に含まれる
  * 18.【respond CAS (ADR-0029)】respondRequest は expected (caller が観測している
- *    response の (epoch, seq)。未裁定なら null) と保存済み response を原子的に
+ *    response の (ballot, seq)。未裁定なら null) と保存済み response を原子的に
  *    比較し、一致するときだけ書き込んで `{ committed: true }` を返すこと。
  *    不一致なら何も書かず (changed も配送せず) `{ committed: false, current }`
- *    で現在の封筒を返すこと。同一 (epoch, seq, responsedBy) の再送は冪等として
+ *    で現在の封筒を返すこと。同一 (ballot, seq, responsedBy) の再送は冪等として
  *    受理する。判定は `acceptsResponse` を使うこと。これにより「未裁定として
  *    観測した caller は保存済み response を置換できない」不変条件を storage が
  *    保証し、遅れた端末の host 昇格による確定済み裁定の上書きを防ぐ。
@@ -482,7 +483,7 @@ export type SynquxTransport = SnapshotStore & {
   ): Promise<{ id: RequestEnvelope['id'] }>
 
   /**
-   * host の裁定を request へ焼き込む。(epoch, seq) が適用順の正になる (ADR-0002)。
+   * host の裁定を request へ焼き込む。(ballot, seq) が適用順の正になる (ADR-0002)。
    * 書き込みは expected との CAS (契約 18、ADR-0029): 保存済み response が
    * expected と一致するときだけ書き、不一致なら書かずに現在値を返す
    */

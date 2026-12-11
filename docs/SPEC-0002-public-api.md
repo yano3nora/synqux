@@ -101,8 +101,8 @@ export type SynquxActionMeta = {
   responsedBy?: Peer['id']
   /** transport サーバ基準の裁定時刻 */
   responsed?: number
-  /** 裁定した host 世代番号 */
-  epoch?: number
+  /** 裁定の試行ごとに進む番号 */
+  ballot?: number
   /** host が採番した適用順連番 */
   seq?: number
   /**
@@ -409,7 +409,7 @@ type SynquxListenerBase = {
   mode: 'host-only' | 'everyone'
   /**
    * effect の実行タイミング (ADR-0021)。既定 'applied' は適用直後。'persisted' は
-   * 「この適用の裁定印 (epoch, seq) 以上の snapshot 耐久化」を観測してから実行する。
+   * 「この適用の裁定印 (ballot, seq) 以上の snapshot 耐久化」を観測してから実行する。
    * alert / location.reload 等スレッドを止める effect は 'persisted' が必須
    * (詳細な契約と保証の範囲は SynquxListener の JSDoc / SPEC-0001 を参照)
    */
@@ -745,7 +745,7 @@ export function isDeliveredSyncedAction(
       | 'dispatched'
       | 'responsedBy'
       | 'responsed'
-      | 'epoch'
+      | 'ballot'
       | 'seq'
     >
   >
@@ -940,15 +940,15 @@ export type SynquxTransport = SnapshotStore & {
   pushRequest(envelope: Omit<RequestEnvelope, 'id'>): Promise<{ id: string }>
 
   /**
-   * host の裁定を request へ焼き込む。(epoch, seq) が適用順の正になる (ADR-0002)。
-   * expected (caller が観測している response の (epoch, seq)。未裁定なら null) と
+   * host の裁定を request へ焼き込む。(ballot, seq) が適用順の正になる (ADR-0002)。
+   * expected (caller が観測している response の (ballot, seq)。未裁定なら null) と
    * 保存済み response を原子的に比較し、一致するときだけ書く CAS (契約 18、ADR-0029)。
    * 不一致なら書かずに現在の封筒を返す。判定は core の acceptsResponse を使う
    */
   respondRequest(
     id: string,
-    patch: { epoch: number; seq: number; responsedBy: Peer['id']; responsed: number; result: string | null },
-    expected: { epoch: number; seq: number } | null,
+    patch: { ballot: number; seq: number; responsedBy: Peer['id']; responsed: number; result: string | null },
+    expected: { ballot: number; seq: number } | null,
   ): Promise<{ committed: true } | { committed: false; current: RequestEnvelope }>
 
   /** 数値 seq < beforeSeq だけを requests から取り除く。未実装でも correctness は不変 */
@@ -959,7 +959,7 @@ export type SynquxTransport = SnapshotStore & {
    * responsed をサーバ採番時刻で付ける (端末時計・transaction 内の解決値は不可)。
    * requests 購読へイベントを流さない。prune 対象外。失敗は reject してよく core が握りつぶす
    */
-  inspectResponse?(id: string, record: { requested: number; responsedBy: Peer['id']; epoch: number; seq: number; snapshotBytes: number; ackMs: number }): Promise<void>
+  inspectResponse?(id: string, record: { requested: number; responsedBy: Peer['id']; ballot: number; seq: number; snapshotBytes: number; ackMs: number }): Promise<void>
 
   subscribeRequests(
     options: { after?: string },  // NOTE: core は v2 (seq 順序) では使わない。prune 済み transport 向けに残置 (ADR-0002 Decision 5)
@@ -1007,7 +1007,7 @@ export type SynquxTransport = SnapshotStore & {
 ## A3: 封筒 wire format
 
 ```ts
-export const SYNQUX_SCHEMA_VERSION = 3  // v2 = host 採番 seq (ADR-0002)、v3 = result 構造化 + responsed (ADR-0008)
+export const SYNQUX_SCHEMA_VERSION = 4  // v2 = host 採番 seq (ADR-0002)、v3 = result 構造化 + responsed (ADR-0008)、v4 = epoch を ballot に改名
 
 /**
  * transport を流れる request 封筒
@@ -1028,7 +1028,7 @@ export type RequestEnvelope = {
   requestedBy: Peer['id']
   responsedBy?: Peer['id']  // host の裁定済みマーク。これの有無が added/changed の実質の区別
   responsed?: number        // serverNow() 基準の裁定時刻 (ADR-0008)。調査用で correctness には使わない
-  epoch?: number            // host 世代番号 (fencing、ADR-0002)。同一 seq 衝突の tiebreak
+  ballot?: number            // 裁定の試行ごとに進む番号 (fencing、ADR-0002)。同一 seq 衝突の tiebreak
   seq?: number              // host 採番の適用順連番 (response 時に焼き込み)。順序の正
   result?: string           // Result の JSON 文字列
 }
@@ -1038,7 +1038,7 @@ type SnapshotEnvelope<TSynced> = {
   v: number                     // SYNQUX_SCHEMA_VERSION
   synced: TSynced
   ordering: {
-    epoch: number
+    ballot: number
     appliedSeq: number
     applied: { [seq: number]: string }  // 直近 200 件の seq → request id 窓 (ADR-0002 Decision 4)
   }

@@ -42,14 +42,18 @@ describe('createOrdering (ADR-0002)', () => {
   })
 
   describe('採番 (beginHosting / issueSeq)', () => {
-    it('初回昇格は epoch 1、以後は観測済み最大 epoch を跨いで進む', () => {
+    it('初回の裁定は ballot 1、以後は観測済み最大 ballot を跨いで進む', () => {
       const ordering = createOrdering()
       expect(ordering.beginHosting()).toBe(1)
-      expect(ordering.beginHosting()).toBe(1) // 継続 host は世代を維持
+      expect(ordering.beginHosting()).toBe(1) // 何も観測しなければ維持
 
-      // 他 host の裁定 (より新しい世代) を観測したら、次の昇格で跨ぐ
-      ordering.observe({ epoch: 3, seq: 10 })
+      // 他 host の裁定 (より大きい ballot) を観測したら、次の裁定で跨ぐ
+      ordering.observe({ ballot: 3, seq: 10 })
       expect(ordering.beginHosting()).toBe(4)
+
+      // 自分の裁定の封筒を観測しても、次の裁定で跨ぐ。host が替わらなくても進む
+      ordering.observe({ ballot: 4, seq: 11 })
+      expect(ordering.beginHosting()).toBe(5)
     })
 
     it('observe は観測済み最大 seq を追跡する', () => {
@@ -82,17 +86,17 @@ describe('createOrdering (ADR-0002)', () => {
       expect(ordering.issueSeq()).toBe(1) // 再発行は同じ seq (衝突は tiebreak が収束)
     })
 
-    it('renewEpoch の後の beginHosting は、前の epoch を跨ぐ', () => {
+    it('renewBallot の後の beginHosting は、前の ballot を跨ぐ', () => {
       const ordering = createOrdering()
       expect(ordering.beginHosting()).toBe(1)
       expect(ordering.beginHosting()).toBe(1)
 
-      ordering.renewEpoch()
-      expect(ordering.state().epoch).toBe(1) // 状態の epoch は変えない
+      ordering.renewBallot()
+      expect(ordering.state().ballot).toBe(1) // 状態の ballot は変えない
       expect(ordering.beginHosting()).toBe(2)
     })
 
-    it('abandonIssue は未適用の発行を捨て、次の裁定で新しい epoch を取らせる', () => {
+    it('abandonIssue は未適用の発行を捨て、次の裁定で新しい ballot を取らせる', () => {
       const ordering = createOrdering()
       expect(ordering.beginHosting()).toBe(1)
       ordering.issueSeq()
@@ -101,7 +105,7 @@ describe('createOrdering (ADR-0002)', () => {
       expect(ordering.hasPendingIssue()).toBe(false)
       expect(ordering.beginHosting()).toBe(2)
 
-      // 発行が無ければ、epoch は変えない
+      // 発行が無ければ、ballot は変えない
       ordering.abandonIssue()
       expect(ordering.beginHosting()).toBe(2)
     })
@@ -124,7 +128,7 @@ describe('createOrdering (ADR-0002)', () => {
     it('restore し、直近窓の id は適用済みとして扱う (正史/敗者の判別)', () => {
       const ordering = createOrdering()
       ordering.restore({
-        epoch: 5,
+        ballot: 5,
         appliedSeq: 10,
         applied: { 9: 'req-9', 10: 'req-10' },
       })
@@ -134,7 +138,7 @@ describe('createOrdering (ADR-0002)', () => {
       expect(ordering.isStale(9)).toBe(true)
       // 窓にない stale id は敗者候補 (isApplied false のまま)
       expect(ordering.isApplied('req-loser')).toBe(false)
-      // 復元した epoch を跨いで昇格する
+      // 復元した ballot を跨いで昇格する
       expect(ordering.beginHosting()).toBe(6)
     })
 
@@ -143,7 +147,7 @@ describe('createOrdering (ADR-0002)', () => {
       ordering.markApplied(1, 'X')
 
       ordering.restore({
-        epoch: 2,
+        ballot: 2,
         appliedSeq: 2,
         applied: { 1: 'Y', 2: 'Z' },
       })
@@ -154,11 +158,11 @@ describe('createOrdering (ADR-0002)', () => {
       expect(ordering.appliedSeq()).toBe(2)
     })
 
-    it('restore は観測済み epoch を後退させない', () => {
+    it('restore は観測済み ballot を後退させない', () => {
       const ordering = createOrdering()
-      ordering.observe({ epoch: 5 })
+      ordering.observe({ ballot: 5 })
 
-      ordering.restore({ epoch: 2, appliedSeq: 0, applied: {} })
+      ordering.restore({ ballot: 2, appliedSeq: 0, applied: {} })
 
       expect(ordering.beginHosting()).toBe(6)
     })
@@ -167,7 +171,7 @@ describe('createOrdering (ADR-0002)', () => {
       const ordering = createOrdering()
       ordering.beginProcessing('P')
 
-      ordering.restore({ epoch: 2, appliedSeq: 0, applied: {} })
+      ordering.restore({ ballot: 2, appliedSeq: 0, applied: {} })
 
       expect(ordering.isProcessing('P')).toBe(true)
     })
@@ -230,10 +234,10 @@ describe('createOrdering (ADR-0002)', () => {
   })
 
   describe('reset (seedSynced の新規 session 初期化)', () => {
-    it('session 状態を初期化し fencing (maxSeenEpoch) だけ維持する', () => {
+    it('session 状態を初期化し fencing (maxSeenBallot) だけ維持する', () => {
       const ordering = createOrdering()
-      ordering.observe({ epoch: 3, seq: 5 })
-      ordering.restore({ epoch: 3, appliedSeq: 5, applied: { 5: 'req-5' } })
+      ordering.observe({ ballot: 3, seq: 5 })
+      ordering.restore({ ballot: 3, appliedSeq: 5, applied: { 5: 'req-5' } })
       ordering.beginProcessing('req-p')
       expect(ordering.acceptAdded('req-6')).toBe(true)
 
@@ -246,7 +250,7 @@ describe('createOrdering (ADR-0002)', () => {
       expect(ordering.isProcessing('req-p')).toBe(false)
       // added guard も解除され、synced 復帰時の backlog replay を受け直せる
       expect(ordering.acceptAdded('req-6')).toBe(true)
-      // fencing は後退しない: 観測済み epoch 3 を跨いだ世代で host になる
+      // fencing は後退しない: 観測済み ballot 3 を跨いだ ballot で裁定する
       expect(ordering.beginHosting()).toBe(4)
     })
   })
@@ -254,7 +258,7 @@ describe('createOrdering (ADR-0002)', () => {
   describe('発行と観測の分離 (ADR-0029)', () => {
     it('retractIssue は自分の発行だけを畳み、観測済みの seq (gap の証拠) は残す', () => {
       const ordering = createOrdering()
-      ordering.observe({ epoch: 1, seq: 5 })
+      ordering.observe({ ballot: 1, seq: 5 })
       expect(ordering.issueSeq()).toBe(1)
       expect(ordering.hasPendingIssue()).toBe(true)
       expect(ordering.maxSeenSeq()).toBe(5)

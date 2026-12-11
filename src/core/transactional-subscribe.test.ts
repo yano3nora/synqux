@@ -264,7 +264,7 @@ describe('subscribe initialization transaction', () => {
 
         return buildSnapshotPayload({
           synced: { ...gameInitialState, count: 4 },
-          ordering: { epoch: 0, appliedSeq: 0, applied: {} },
+          ordering: { ballot: 0, appliedSeq: 0, applied: {} },
         })
       },
     }

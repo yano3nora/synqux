@@ -111,21 +111,21 @@ describe('synquxSlice', () => {
         request: pending({
           id: 'r-1',
           responsedBy: 'peer-1',
-          epoch: 1,
+          ballot: 1,
           seq: 1,
         }),
       }),
-      // dual-host 敗者への再裁定: 新しい (epoch, seq) で上書きされる
+      // dual-host 敗者への再裁定: 新しい (ballot, seq) で上書きされる
       synquxActions.requestChanged({
         request: pending({
           id: 'r-1',
           responsedBy: 'peer-2',
-          epoch: 2,
+          ballot: 2,
           seq: 3,
         }),
       }),
     )
-    expect(state.requests.entities['r-1']?.epoch).toBe(2)
+    expect(state.requests.entities['r-1']?.ballot).toBe(2)
     expect(state.requests.entities['r-1']?.seq).toBe(3)
   })
 

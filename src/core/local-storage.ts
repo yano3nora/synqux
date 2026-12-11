@@ -10,14 +10,14 @@ const isStoredSnapshot = (value: unknown): value is StoredSnapshot => {
   const candidate = value as Partial<StoredSnapshot>
   return (
     typeof candidate.payload === 'string' &&
-    typeof candidate.fence?.epoch === 'number' &&
+    typeof candidate.fence?.ballot === 'number' &&
     typeof candidate.fence.appliedSeq === 'number'
   )
 }
 
 const acceptsFence = (stored: SnapshotFence, next: SnapshotFence): boolean =>
-  next.epoch > stored.epoch ||
-  (next.epoch === stored.epoch && next.appliedSeq >= stored.appliedSeq)
+  next.ballot > stored.ballot ||
+  (next.ballot === stored.ballot && next.appliedSeq >= stored.appliedSeq)
 
 /**
  * localStorage 実装の SnapshotStore (standalone 用の既定実装)
@@ -55,7 +55,10 @@ export const localStorageSnapshotStore = (): SnapshotStore => ({
       }
 
       const parsed: unknown = JSON.parse(raw)
-      return isStoredSnapshot(parsed) ? parsed.payload : null
+      // fence の形は見ない。fence の形が古い snapshot を absent にすると、復元なしで
+      // 始まり、次の保存が黙って上書きする。payload を返せば、core が形式バージョンで拒否する
+      const payload = (parsed as { payload?: unknown } | null)?.payload
+      return typeof payload === 'string' ? payload : null
     } catch (e) {
       console.error(e)
       return null

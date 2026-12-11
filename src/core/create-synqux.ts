@@ -97,9 +97,9 @@ const CHECKPOINT_RETRY_DELAYS_MS = [1_000, 2_000, 4_000]
 /** snapshot payload の UTF-8 byte 数の計測用 (状態を持たない) */
 const UTF8_ENCODER = new TextEncoder()
 
-/** (epoch, appliedSeq) の辞書順比較。fencing (ADR-0011) と同一の順序 */
+/** (ballot, appliedSeq) の辞書順比較。fencing (ADR-0011) と同一の順序 */
 const compareFence = (a: SnapshotFence, b: SnapshotFence): number =>
-  a.epoch !== b.epoch ? a.epoch - b.epoch : a.appliedSeq - b.appliedSeq
+  a.ballot !== b.ballot ? a.ballot - b.ballot : a.appliedSeq - b.appliedSeq
 
 type PendingPersistedEffect = {
   fence: SnapshotFence
@@ -140,7 +140,7 @@ type SessionSyncState = {
   observedSyncEvidence: boolean
 
   /**
-   * 永続化水位 (ADR-0021 Decision 3): 「(epoch, appliedSeq) がここまでの snapshot
+   * 永続化水位 (ADR-0021 Decision 3): 「(ballot, appliedSeq) がここまでの snapshot
    * は耐久化済み」の辞書順単調 max。情報源は (a) 自端末 persistSnapshot の
    * committed resolve、(b) transport.subscribeSnapshotFence、(c) load した
    * snapshot の fence (load できた = 耐久化済みの事実)
@@ -149,7 +149,7 @@ type SessionSyncState = {
 
   /**
    * 耐久化済み appliedSeq の単調 max (ADR-0029)。persistedWatermark は辞書順
-   * (epoch 優先) のため、高 epoch・低 seq の fence で appliedSeq が後退し得る。
+   * (ballot 優先) のため、高 ballot・低 seq の fence で appliedSeq が後退し得る。
    * catch-up barrier と gap 検知は「群が到達した位置」を忘れてはいけないので
    * seq 単独の max を別に持つ
    */
@@ -177,12 +177,12 @@ type SessionSyncState = {
 
   /**
    * 決定性検出網: host が試し実行した synced (canonical JSON) の request id 控え。
-   * 全量 restore で古い土台の控えを破棄する。裁定印 (epoch / seq) も控え、
+   * 全量 restore で古い土台の控えを破棄する。裁定印 (ballot / seq) も控え、
    * 別の host の裁定が適用されたときは比べない
    */
   expectedSyncedByRequest: Map<
     RequestEnvelope['id'],
-    { epoch: number; seq: number; synced: string }
+    { ballot: number; seq: number; synced: string }
   >
 
   /**
@@ -215,7 +215,7 @@ const createSessionSyncState = (): SessionSyncState => ({
   replayDeliveredIds: new Set(),
   barrierPassed: false,
   observedSyncEvidence: false,
-  persistedWatermark: { epoch: 0, appliedSeq: 0 },
+  persistedWatermark: { ballot: 0, appliedSeq: 0 },
   maxPersistedAppliedSeq: 0,
   hostWatermarkRefreshed: false,
   hostWatermarkRefresh: null,
@@ -242,7 +242,7 @@ const updatePersistedWatermark = (
   }
 
   syncState.persistedWatermark = {
-    epoch: fence.epoch,
+    ballot: fence.ballot,
     appliedSeq: fence.appliedSeq,
   }
   // 重複・逆順の fence イベントは上の単調 max が吸収する。到達済み entry だけを
@@ -275,7 +275,7 @@ const enqueuePersistedEffect = (
       // 再び kill し得る) ため、warn + drop に倒す (ADR-0021 Decision 3)
       syncState.pendingPersistedEffects.delete(entry)
       console.warn(
-        `[synqux] Dropped a "fire: 'persisted'" listener effect: the persisted watermark did not reach (epoch=${String(fence.epoch)}, seq=${String(fence.appliedSeq)}) within ${String(PERSISTED_FIRE_TIMEOUT_MS)}ms.`,
+        `[synqux] Dropped a "fire: 'persisted'" listener effect: the persisted watermark did not reach (ballot=${String(fence.ballot)}, seq=${String(fence.appliedSeq)}) within ${String(PERSISTED_FIRE_TIMEOUT_MS)}ms.`,
       )
     }, PERSISTED_FIRE_TIMEOUT_MS),
   }
@@ -300,7 +300,12 @@ const AUTOMATION_REQUESTED_AT = Symbol('synqux.automationRequestedAt')
 type DeliveryMeta = Required<
   Pick<
     SynquxActionMeta,
-    'requestedBy' | 'dispatched' | 'responsedBy' | 'responsed' | 'epoch' | 'seq'
+    | 'requestedBy'
+    | 'dispatched'
+    | 'responsedBy'
+    | 'responsed'
+    | 'ballot'
+    | 'seq'
   >
 > &
   Pick<SynquxActionMeta, 'replay'>
@@ -530,7 +535,7 @@ type SynquxListenerBase = {
   /**
    * effect の実行タイミング (ADR-0021 Decision 3)。既定 'applied' は適用直後。
    * 'persisted' は「永続化水位 (persisted watermark) がこの適用の裁定印
-   * (epoch, seq) 以上に達してから」実行する。
+   * (ballot, seq) 以上に達してから」実行する。
    *
    * 【docs 契約 (ADR-0021 Decision 5)】スレッドを止める UI (alert / confirm) や
    * navigation (location.reload) を含む effect は 'persisted' の宣言を必須とし、
@@ -976,7 +981,7 @@ export const createSynqux = <
   const verifyDeterminism = (
     id: RequestEnvelope['id'],
     actual: TSynced,
-    applied: Pick<RequestEnvelope, 'epoch' | 'seq' | 'responsedBy'>,
+    applied: Pick<RequestEnvelope, 'ballot' | 'seq' | 'responsedBy'>,
     selfId: Peer['id'] | null,
   ): void => {
     const trial = session?.syncState.expectedSyncedByRequest.get(id)
@@ -991,7 +996,7 @@ export const createSynqux = <
     // 裁定が適用されると、試し実行とは裁定印 (responsed 等) が違って当然である
     if (
       applied.responsedBy !== selfId ||
-      applied.epoch !== trial.epoch ||
+      applied.ballot !== trial.ballot ||
       applied.seq !== trial.seq
     ) {
       return
@@ -1231,10 +1236,10 @@ export const createSynqux = <
         continue
       }
 
-      if (session && meta?.epoch !== undefined && meta.seq !== undefined) {
+      if (session && meta?.ballot !== undefined && meta.seq !== undefined) {
         enqueuePersistedEffect(
           session.syncState,
-          { epoch: meta.epoch, appliedSeq: meta.seq },
+          { ballot: meta.ballot, appliedSeq: meta.seq },
           fire,
         )
       } else {
@@ -1265,13 +1270,13 @@ export const createSynqux = <
     }
 
     const local = ordering.state()
-    // 同値 fence では保存しない (epoch インフレと無駄 write の抑止)。fencing の
+    // 同値 fence では保存しない (ballot インフレと無駄 write の抑止)。fencing の
     // 同値受理により、追い越しがあるときだけ保存すれば保存地点の単調性は保たれる。
-    // appliedSeq 単独比較にしないこと — 旧 epoch の分岐 (appliedSeq だけ先行) で
+    // appliedSeq 単独比較にしないこと — 旧 ballot の分岐 (appliedSeq だけ先行) で
     // 正史 snapshot を上書きしないため
     if (
       compareFence(
-        { epoch: local.epoch, appliedSeq: local.appliedSeq },
+        { ballot: local.ballot, appliedSeq: local.appliedSeq },
         subscriptionSession.syncState.persistedWatermark,
       ) <= 0
     ) {
@@ -1281,7 +1286,7 @@ export const createSynqux = <
     subscriptionSession.syncState.checkpointRunning = true
     void (async () => {
       try {
-        // barrier 通過後に hosting epoch を確立してから保存する (Decision 4)。
+        // barrier 通過後に hosting ballot を確立してから保存する (Decision 4)。
         // 保存内容は評価固定し、retry でも同じ (state, fence) を書く
         ordering.beginHosting()
         const orderingState = ordering.state()
@@ -1301,7 +1306,7 @@ export const createSynqux = <
               // watermark は自 session の state にのみ反映する (旧 task が
               // 新 session を汚染できない構造)
               updatePersistedWatermark(subscriptionSession.syncState, {
-                epoch: orderingState.epoch,
+                ballot: orderingState.ballot,
                 appliedSeq: orderingState.appliedSeq,
               })
             }
@@ -1402,7 +1407,7 @@ export const createSynqux = <
       persistingSession.groupId,
       payload,
       {
-        epoch: orderingState.epoch,
+        ballot: orderingState.ballot,
         appliedSeq: orderingState.appliedSeq,
       },
     )
@@ -1436,7 +1441,7 @@ export const createSynqux = <
           ordering: orderingState,
         }),
         {
-          epoch: orderingState.epoch,
+          ballot: orderingState.ballot,
           appliedSeq: orderingState.appliedSeq,
         },
       ),
@@ -1472,7 +1477,7 @@ export const createSynqux = <
     requestedBy: envelope.requestedBy,
     responsedBy: envelope.responsedBy,
     responsed: envelope.responsed,
-    epoch: envelope.epoch,
+    ballot: envelope.ballot,
     seq: envelope.seq,
     action: {
       type: envelope.action.type,
@@ -1678,7 +1683,7 @@ export const createSynqux = <
       if (payload && session === target) {
         const envelope = parseSnapshotPayload(payload)
         updatePersistedWatermark(target.syncState, {
-          epoch: envelope.ordering.epoch,
+          ballot: envelope.ordering.ballot,
           appliedSeq: envelope.ordering.appliedSeq,
         })
       }
@@ -1705,7 +1710,7 @@ export const createSynqux = <
       return
     }
     target.syncState.replayDeliveredIds.delete(request.id)
-    ordering.observe({ epoch: request.epoch, seq: request.seq })
+    ordering.observe({ ballot: request.ballot, seq: request.seq })
     target.store.dispatch(synquxActions.requestChanged({ request }))
   }
 
@@ -1828,13 +1833,13 @@ export const createSynqux = <
           }
 
           // 契約 18 の expected: 未裁定なら null、確定敗者の再裁定なら観測済みの
-          // 旧 (epoch, seq)。保存値がこれと違えば他 host の裁定が確定している
+          // 旧 (ballot, seq)。保存値がこれと違えば他 host の裁定が確定している
           const expected: RespondExpectation =
-            entity.epoch !== undefined && entity.seq !== undefined
-              ? { epoch: entity.epoch, seq: entity.seq }
+            entity.ballot !== undefined && entity.seq !== undefined
+              ? { ballot: entity.ballot, seq: entity.seq }
               : null
 
-          const epoch = ordering.beginHosting()
+          const ballot = ordering.beginHosting()
           const seq = ordering.issueSeq()
 
           let successfulAdjudication: {
@@ -1848,7 +1853,7 @@ export const createSynqux = <
           const delivery = {
             requestedBy: entity.requestedBy,
             dispatched: entity.requested,
-            epoch,
+            ballot,
             seq,
             responsedBy,
             responsed,
@@ -1877,7 +1882,7 @@ export const createSynqux = <
               !(result?.type === 'error' && !result.message)
             ) {
               adjudicationSession?.syncState.expectedSyncedByRequest.set(id, {
-                epoch,
+                ballot,
                 seq,
                 synced: canonicalStringify(config.selectSynced(next)),
               })
@@ -1886,7 +1891,7 @@ export const createSynqux = <
             // ここが裁定の確定点。以後の transport / snapshot 障害で内容を
             // 差し替えないよう、配信前に response 封筒を凍結する (ADR-0010)
             frozenResponse = Object.freeze({
-              epoch,
+              ballot,
               seq,
               responsedBy,
               responsed,
@@ -1897,7 +1902,7 @@ export const createSynqux = <
             // reducer throw も正当な拒否裁定として、この時点で内容を確定する
             console.error(e)
             frozenResponse = Object.freeze({
-              epoch,
+              ballot,
               seq,
               responsedBy,
               responsed,
@@ -1931,7 +1936,7 @@ export const createSynqux = <
             ) {
               if (session === adjudicationSession) {
                 ordering.retractIssue(seq)
-                ordering.renewEpoch()
+                ordering.renewBallot()
               }
               abandonedDelivery = true
               break
@@ -1982,7 +1987,7 @@ export const createSynqux = <
                 if (session === adjudicationSession) {
                   ordering.retractIssue(seq)
                   // やり直しの裁定を、放棄した response の再送と区別させる
-                  ordering.renewEpoch()
+                  ordering.renewBallot()
                 }
                 abandonedDelivery = true
                 break
@@ -2020,7 +2025,7 @@ export const createSynqux = <
           if (adjudicationSession !== null && session === adjudicationSession) {
             ingestResponded(adjudicationSession, {
               ...entity,
-              epoch,
+              ballot,
               seq,
               responsedBy,
               responsed,
@@ -2044,7 +2049,7 @@ export const createSynqux = <
               .inspectResponse(id, {
                 requested: entity.requested,
                 responsedBy,
-                epoch,
+                ballot,
                 seq,
                 snapshotBytes: adjudicationSession.syncState.lastSnapshotBytes,
                 ackMs,
@@ -2091,7 +2096,7 @@ export const createSynqux = <
                   // persisted watermark の情報源 (a): 自端末の committed resolve
                   // (ADR-0021 Decision 3)。裁定元 session の state にのみ反映する
                   updatePersistedWatermark(adjudicationSession.syncState, {
-                    epoch: orderingState.epoch,
+                    ballot: orderingState.ballot,
                     appliedSeq: orderingState.appliedSeq,
                   })
                   const beforeSeq =
@@ -2181,7 +2186,7 @@ export const createSynqux = <
    * ここで初めて request.action が全端末に dispatch される
    *
    * 適用規則は「appliedSeq + 1 の seq を持つ envelope を適用」。同一 seq に
-   * 複数 request が衝突している場合 (dual-host 窓) は (epoch 降順,
+   * 複数 request が衝突している場合 (dual-host 窓) は (ballot 降順,
    * responsedBy 辞書順降順) の決定的 tiebreak で勝者を選び、敗者は host の
    * 再裁定 (requestChanged で entity が新しい seq に上書きされる) を待つ
    */
@@ -2237,11 +2242,11 @@ export const createSynqux = <
           )
           const winner = rivals.reduce((best, candidate) => {
             const bestKey: [number, string] = [
-              best.epoch ?? 0,
+              best.ballot ?? 0,
               best.responsedBy ?? '',
             ]
             const candidateKey: [number, string] = [
-              candidate.epoch ?? 0,
+              candidate.ballot ?? 0,
               candidate.responsedBy ?? '',
             ]
             return candidateKey[0] > bestKey[0] ||
@@ -2300,7 +2305,7 @@ export const createSynqux = <
               dispatched: entity.requested,
               responsedBy: entity.responsedBy!,
               responsed: entity.responsed!,
-              epoch: entity.epoch!,
+              ballot: entity.ballot!,
               seq: entity.seq!,
               // 印は封筒には書かない端末ローカルの配送経路判定 (ADR-0021)
               ...(isReplayDelivery ? { replay: true } : {}),
@@ -2884,7 +2889,7 @@ export const createSynqux = <
       // persisted watermark の情報源 (c): load できた snapshot の fence は
       // 耐久化済みの事実 (ADR-0021 Decision 3)
       updatePersistedWatermark(syncState, {
-        epoch: envelope.ordering.epoch,
+        ballot: envelope.ordering.ballot,
         appliedSeq: envelope.ordering.appliedSeq,
       })
       syncState.observedSyncEvidence = true
@@ -2929,7 +2934,7 @@ export const createSynqux = <
           }
 
           const request = parseEnvelope(envelope)
-          ordering.observe({ epoch: request.epoch, seq: request.seq })
+          ordering.observe({ ballot: request.ballot, seq: request.seq })
 
           // restore タイミング次第で裁定済み request が added で届く。
           // 裁定済みのものは changed 相当として適用側の待機 loop に回す。
@@ -2963,7 +2968,7 @@ export const createSynqux = <
           // (敗者の再裁定など)。replay 印を外して live の発火対象へ戻す
           syncState.replayDeliveredIds.delete(request.id)
 
-          ordering.observe({ epoch: request.epoch, seq: request.seq })
+          ordering.observe({ ballot: request.ballot, seq: request.seq })
           store.dispatch(synquxActions.requestChanged({ request }))
         },
 
@@ -3087,7 +3092,7 @@ export const createSynqux = <
           // load できた fence は restore 採否と無関係に耐久化済みの事実
           // (persisted watermark の情報源 (c)、ADR-0021 Decision 3)
           updatePersistedWatermark(subscriptionSession.syncState, {
-            epoch: envelope.ordering.epoch,
+            ballot: envelope.ordering.ballot,
             appliedSeq: envelope.ordering.appliedSeq,
           })
           subscriptionSession.syncState.observedSyncEvidence = true

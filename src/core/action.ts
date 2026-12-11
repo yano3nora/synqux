@@ -55,7 +55,7 @@ export const normalizeSyncedActionMeta = (
  *
  * createSyncedAction が生成時に hash / dispatched を付与するため required。
  * ゲーム判定に使ってよいのは hash / requestedBy / dispatched。response 系
- * (responsedBy / responsed / epoch / seq) は診断専用 (SynquxActionMeta 参照)。
+ * (responsedBy / responsed / ballot / seq) は診断専用 (SynquxActionMeta 参照)。
  * root は locals reducer にのみ渡る (synced reducer では常に undefined)
  */
 export type SyncedActionMeta<TRoot = unknown> = Omit<SynquxActionMeta, 'root'> &
