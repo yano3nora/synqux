@@ -74,12 +74,49 @@ describe('createOrdering (ADR-0002)', () => {
 
     it('retractIssue で発行を取り消し、host の永久停止を防ぐ', () => {
       const ordering = createOrdering()
-      ordering.issueSeq()
+      const issued = ordering.issueSeq()
       expect(ordering.hasPendingIssue()).toBe(true)
 
-      ordering.retractIssue()
+      ordering.retractIssue(issued)
       expect(ordering.hasPendingIssue()).toBe(false)
       expect(ordering.issueSeq()).toBe(1) // 再発行は同じ seq (衝突は tiebreak が収束)
+    })
+
+    it('renewEpoch の後の beginHosting は、前の epoch を跨ぐ', () => {
+      const ordering = createOrdering()
+      expect(ordering.beginHosting()).toBe(1)
+      expect(ordering.beginHosting()).toBe(1)
+
+      ordering.renewEpoch()
+      expect(ordering.state().epoch).toBe(1) // 状態の epoch は変えない
+      expect(ordering.beginHosting()).toBe(2)
+    })
+
+    it('abandonIssue は未適用の発行を捨て、次の裁定で新しい epoch を取らせる', () => {
+      const ordering = createOrdering()
+      expect(ordering.beginHosting()).toBe(1)
+      ordering.issueSeq()
+
+      ordering.abandonIssue()
+      expect(ordering.hasPendingIssue()).toBe(false)
+      expect(ordering.beginHosting()).toBe(2)
+
+      // 発行が無ければ、epoch は変えない
+      ordering.abandonIssue()
+      expect(ordering.beginHosting()).toBe(2)
+    })
+
+    it('retractIssue は、現在の発行と違う seq では取り消さない', () => {
+      const ordering = createOrdering()
+      // seq 1 を発行した request は、別の host の裁定で適用済みになった
+      expect(ordering.issueSeq()).toBe(1)
+      ordering.markApplied(1, 'X')
+      // 次の request に seq 2 を発行する
+      expect(ordering.issueSeq()).toBe(2)
+
+      // 前の request の respond が遅れて失敗しても、seq 2 の発行は残る
+      ordering.retractIssue(1)
+      expect(ordering.hasPendingIssue()).toBe(true)
     })
   })
 
@@ -222,7 +259,7 @@ describe('createOrdering (ADR-0002)', () => {
       expect(ordering.hasPendingIssue()).toBe(true)
       expect(ordering.maxSeenSeq()).toBe(5)
 
-      ordering.retractIssue()
+      ordering.retractIssue(1)
       expect(ordering.hasPendingIssue()).toBe(false)
       expect(ordering.maxSeenSeq()).toBe(5)
     })

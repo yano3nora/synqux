@@ -75,9 +75,26 @@ export type Ordering = {
    * 発行の取り消し (respondRequest が throw したときの復旧用)
    * 永続化に成功していた場合は同一 seq の二重発行 = 衝突になり得るが、
    * それは fencing の tiebreak が収束させる。発行済みが残って host が
-   * 永久停止するより軽症、という判断
+   * 永久停止するより軽症、という判断。
+   * 取り消すのは、seq が現在の発行と一致するときだけ。前の任期の respond が遅れて
+   * 失敗したときに、別の request の新しい発行を取り消さない
    */
-  retractIssue(): void
+  retractIssue(seq: number): void
+
+  /**
+   * 次の裁定で、必ず新しい epoch を取らせる。送信を放棄した裁定をやり直すときに使う。
+   * 放棄した response は、ack が失われただけで保存済みのことがある。同じ
+   * (epoch, seq) でやり直すと、CAS が再送とみなして保存済みの裁定を上書きする。
+   * epoch を変えれば CAS は棄却し、保存済みの裁定が read-back で採用される
+   */
+  renewEpoch(): void
+
+  /**
+   * session の終了時に、未適用の発行を捨てる。次の裁定では新しい epoch を取らせる。
+   * 裁定 fork は、session が替わると送信を放棄し、ordering に触らない。ここで
+   * 捨てないと、発行が次の session に残り、host の裁定が止まる
+   */
+  abandonIssue(): void
 
   /** 「この request を適用した後」の snapshot 用順序状態 (ack await 前に評価固定する) */
   stateWith(seq: number, id: RequestEnvelope['id']): OrderingState
@@ -143,6 +160,13 @@ export const createOrdering = (): Ordering => {
           appliedIds.delete(id)
         }
       }
+    }
+  }
+
+  const renewEpoch = (): void => {
+    if (myEpoch !== null) {
+      maxSeenEpoch = Math.max(maxSeenEpoch, myEpoch)
+      myEpoch = null
     }
   }
 
@@ -213,6 +237,15 @@ export const createOrdering = (): Ordering => {
       return myEpoch
     },
 
+    renewEpoch,
+
+    abandonIssue() {
+      if (myIssuedSeq > appliedSeq) {
+        myIssuedSeq = appliedSeq
+        renewEpoch()
+      }
+    },
+
     issueSeq() {
       if (myIssuedSeq > appliedSeq) {
         // 直列裁定の前提: 発行済みが未適用のうちは次を発行しない (呼び出し側バグ)
@@ -229,9 +262,11 @@ export const createOrdering = (): Ordering => {
       return myIssuedSeq > appliedSeq
     },
 
-    retractIssue() {
+    retractIssue(seq) {
       // 自分の発行だけを畳む。観測済み seq (gap の証拠) は残す
-      myIssuedSeq = appliedSeq
+      if (myIssuedSeq === seq) {
+        myIssuedSeq = appliedSeq
+      }
     },
 
     stateWith(seq, id) {
