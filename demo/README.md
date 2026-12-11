@@ -25,6 +25,7 @@ npm run demo
 5. A tab with `?role=dedicated` always stays the host.
 6. A tab with `?role=guest` never becomes the host (but can send requests).
 7. Click the guest/player role buttons to call `setRole`. The self ID stays the same while the host role moves or another tab takes over.
+8. Open every tab with `?slowMs=0` and click +1. Every adjudication now counts as slow: `host slow?` turns to SLOW in all tabs, `connections/{group}/{hostId}/slow` becomes `true`, and `logs/{group}/inspections` gets a record with `ackMs`. Stop clicking and the flag clears after about 10 seconds. Without the parameter (default 1000ms) nothing is flagged or recorded on a local emulator.
 
 ## Stress mode
 

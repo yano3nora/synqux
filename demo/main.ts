@@ -1,7 +1,13 @@
 import { configureStore } from '@reduxjs/toolkit'
 import { initializeApp } from 'firebase/app'
 import { connectDatabaseEmulator, getDatabase } from 'firebase/database'
-import { selectIsHost, selectPeers, selectSelfId, type PeerRole } from 'synqux'
+import {
+  selectIsHost,
+  selectIsHostSlow,
+  selectPeers,
+  selectSelfId,
+  type PeerRole,
+} from 'synqux'
 import { firebaseTransport } from 'synqux/firebase'
 import { createRig } from './rig'
 import { add, append, demoSlice, set, setLocked, stepTo } from './slice'
@@ -34,6 +40,13 @@ const role: PeerRole | undefined =
     : undefined
 const stormTotal = Number(params.get('storm'))
 const botEnabled = params.get('bot') === '1'
+// `?slowMs=0` treats every adjudication as slow, so the host-slow flag and the
+// inspections can be checked on a local emulator (where acks return in a few ms).
+const slowMsParam = params.get('slowMs')
+const slowThresholdMs =
+  slowMsParam !== null && Number.isFinite(Number(slowMsParam))
+    ? Math.max(0, Number(slowMsParam))
+    : undefined
 const BOT_FILL_TARGET = 50
 
 // Wiring phase: the definition's createSynqux wires rootReducer / selectSynced /
@@ -45,6 +58,7 @@ const synqux = createSynqux({
   transport: firebaseTransport(db),
   synced: demoSlice.reducer,
   locals: {},
+  slowThresholdMs,
   // Bot mode (?bot=1): a host-driven multi-step chain. Every rule derives its
   // next action from synced state alone, so after host migration the new host
   // continues the chain with no handover state (ADR-0015). See README "Bot mode".
@@ -139,6 +153,9 @@ const render = (): void => {
   el('ledger-sent').textContent = String(stormSent)
   el('self').textContent = selectSelfId(state) ?? '(connecting...)'
   el('host').textContent = selectIsHost(state) ? 'HOST 👑' : 'client'
+  el('host-slow').textContent = selectIsHostSlow(state)
+    ? 'SLOW 🐢 (host responses are delayed)'
+    : 'no'
   el('bot').textContent = botEnabled
     ? selectIsHost(state)
       ? 'on (this tab drives the chain)'
