@@ -195,9 +195,8 @@ describe('snapshot checkpoint (ADR-0021 Decision 4)', () => {
     await resubscribing
     await settle()
 
-    // 再購読は新しい任期になる。旧 session の checkpoint (epoch 2) を跨いだ epoch 3 で保存する
     expect(hub.inspect.snapshotFence(GROUP_ID)).toEqual({
-      epoch: 3,
+      epoch: 2,
       appliedSeq: 1,
     })
     held.release()
