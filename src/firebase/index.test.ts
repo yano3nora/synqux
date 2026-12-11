@@ -223,6 +223,7 @@ describe('firebaseTransport', () => {
       connected: 123_456,
       role: 'player',
       label: null,
+      slow: null,
       // 再登録の瞬間は生存確実なので lastSeenAt はサーバ採番で焼き直す (ADR-0016)
       lastSeenAt: { '.sv': 'timestamp' },
     })
@@ -245,6 +246,31 @@ describe('firebaseTransport', () => {
       { role: 'guest' },
     )
     expect(h.setMock.mock.calls[1]?.[1]).toMatchObject({ role: 'guest' })
+  })
+
+  it('updateSelf は patch にある属性だけを書き、切断復帰では slow も引き継ぐ (契約 9)', async () => {
+    h.pushKeys.push('conn-1')
+    const { transport } = await connect()
+    const watcher = h.connectedSubscriptions.at(-1)!
+    const self = expect.objectContaining({
+      path: `connections/${GROUP_ID}/conn-1`,
+    })
+
+    await transport.updateSelf({ role: 'guest' })
+    await transport.updateSelf({ slow: true })
+    expect(h.updateMock).toHaveBeenLastCalledWith(self, { slow: true })
+
+    watcher.callback({ val: () => false })
+    watcher.callback({ val: () => true })
+    await vi.waitFor(() => expect(h.setMock).toHaveBeenCalledTimes(2))
+    expect(h.setMock.mock.calls[1]?.[1]).toMatchObject({
+      role: 'guest',
+      slow: true,
+    })
+
+    // false は key を消す
+    await transport.updateSelf({ slow: false })
+    expect(h.updateMock).toHaveBeenLastCalledWith(self, { slow: null })
   })
 
   it('connect: watcher の初回 true では presence を二重登録しない', async () => {
@@ -971,6 +997,7 @@ describe('firebaseTransport', () => {
       epoch: 1,
       seq: 2,
       snapshotBytes: 345,
+      ackMs: 1_500,
     })
 
     expect(h.setMock).toHaveBeenCalledTimes(1)
@@ -985,6 +1012,7 @@ describe('firebaseTransport', () => {
       epoch: 1,
       seq: 2,
       snapshotBytes: 345,
+      ackMs: 1_500,
       responsed: { '.sv': 'timestamp' },
     })
     // request node (requests/) へは書かない (購読中 node への二重 changed を避ける)

@@ -43,6 +43,13 @@ export type Peer = {
    * connected を起点にする (TASK-260812 / ADR-0016)
    */
   lastSeenAt?: number
+
+  /**
+   * この端末の respond の ack 待ち時間が、しきい値 (`slowThresholdMs`) を
+   * 超えているか。意味を持つのは host の値だけで、`selectIsHostSlow` が読む。
+   * host の上りの詰まりを全端末へ知らせる
+   */
+  slow?: boolean
 }
 
 /**
@@ -311,6 +318,8 @@ export type InspectionRecord = {
   seq: number
   /** 直前に commit した snapshot payload の byte 数 (未保存なら 0)。帯域の予測用 */
   snapshotBytes: number
+  /** respond の最初の送信から commit の ack までの端末内の経過時間 ms */
+  ackMs: number
 }
 
 export type SnapshotStore = {
@@ -361,7 +370,7 @@ export type SnapshotStore = {
  *    connect は options.signal の abort で速やかに reject し、登録済み presence を
  *    残さないこと (省略時は接続確立まで無期限に待ってよい)
  * 9. 【updateSelf】自 peer の presence を in-place 更新すること。id / connected は
- *    不変であること。更新は全端末の subscribePeers へ onChanged として配送し、
+ *    不変であること。patch に無い属性 (role / slow) は変えないこと。更新は全端末の subscribePeers へ onChanged として配送し、
  *    切断復帰時の presence 再登録 (契約 5 / ADR-0006) は更新後の値で行うこと
  * 10.【heartbeat】自 peer の lastSeenAt をサーバ基準時刻で更新し、onChanged として
  *    全端末へ配送すること。他の presence 属性は変更しない
@@ -445,7 +454,7 @@ export type SynquxTransport = SnapshotStore & {
   disconnect(): Promise<void>
 
   /** 自 peer の presence 属性を in-place 更新する (契約 9) */
-  updateSelf(patch: { role?: PeerRole }): Promise<void>
+  updateSelf(patch: { role?: PeerRole; slow?: boolean }): Promise<void>
 
   /** 自 peer の lastSeenAt をサーバ基準時刻で touch する (契約 10、ADR-0016) */
   heartbeat(): Promise<void>

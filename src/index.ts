@@ -106,6 +106,7 @@ export {
 export {
   selectIsHost,
   selectIsLive,
+  selectIsHostSlow,
   selectIsSyncStalled,
   selectIsSyncUnrecoverable,
   selectPeers,

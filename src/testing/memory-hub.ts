@@ -463,7 +463,14 @@ export function createMemoryHub(): MemoryHub {
           throw new Error(`Unknown peer: ${peerId}`)
         }
 
-        const updated: Peer = { ...current, role: patch.role }
+        // 契約 9: patch に無い属性は変えない
+        const updated: Peer = { ...current }
+        if (patch.role !== undefined) {
+          updated.role = patch.role
+        }
+        if (patch.slow !== undefined) {
+          updated.slow = patch.slow
+        }
         group.peers[index] = updated
         for (const subscriber of group.peerSubscribers) {
           enqueue(subscriber, () =>

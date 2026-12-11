@@ -36,6 +36,8 @@ export type Peer = {
   role?: PeerRole
   /** 端末の識別ラベル (移植元で agent が持っていた process id 相当)。host 導出には使わない */
   label?: string
+  /** この端末の respond の ack 待ち時間が slowThresholdMs を超えているか。host の値を selectIsHostSlow が読む */
+  slow?: boolean
 }
 
 /** Result.message の型契約 (ADR-0008)。拡張は consumer が generics で行う */
@@ -304,6 +306,11 @@ export type CreateSynquxConfig<
   mode?: 'synced' | 'standalone'
   /** seq gap が継続したと判定するヒステリシス ms。既定 30,000。correctness には使わない */
   stallAfterMs?: number
+  /**
+   * host の respond の ack 待ち時間 (ackMs) を「遅い」と判定するしきい値 ms。既定 1,000。
+   * 超えている間、host は presence の slow を true にする。inspections も超えた裁定だけを残す
+   */
+  slowThresholdMs?: number
   /** readonly 端末などで request 送信自体を抑止する hook (移植元 scenes.readonly 相当)。既定 () => true */
   canRequest?: (root: TRoot) => boolean
   /**
@@ -756,6 +763,7 @@ export function isResultForPeer(
 // ============================================================
 
 export function selectIsHost(root: { synqux: SynquxState }): boolean  // standalone 時は常に true
+export function selectIsHostSlow(root: { synqux: SynquxState }): boolean  // host の respond が遅れているか。standalone 時は常に false
 export function selectPeers(root: { synqux: SynquxState }): Peer[]
 export function selectSelfId(root: { synqux: SynquxState }): Peer['id'] | null
 export function selectSelf(root: { synqux: SynquxState }): Peer | null
@@ -906,8 +914,11 @@ export type SynquxTransport = SnapshotStore & {
   /** presence 登録。selfId は transport が採番する。signal の abort は presence を残さず reject (契約 8, ADR-0012) */
   connect(options: { groupId: string; role?: Peer['role']; label?: Peer['label']; signal?: AbortSignal }): Promise<{ selfId: string }>
   disconnect(): Promise<void>
-  /** id / connected を維持して presence を更新し、全 peer 購読へ onChanged を配送する (契約 9, ADR-0014) */
-  updateSelf(patch: { role?: PeerRole }): Promise<void>
+  /**
+   * id / connected を維持して presence を更新し、全 peer 購読へ onChanged を配送する (契約 9, ADR-0014)。
+   * patch に無い属性は変えない
+   */
+  updateSelf(patch: { role?: PeerRole; slow?: boolean }): Promise<void>
   /** 自 peer の lastSeenAt をサーバ時刻で touch する (契約 10, ADR-0016) */
   heartbeat(): Promise<void>
   /** 対象 peer の role を 'guest' へ書き換える。対象不在は no-op (契約 11, ADR-0016) */
@@ -944,11 +955,11 @@ export type SynquxTransport = SnapshotStore & {
   pruneRequests?(beforeSeq: number): Promise<void>
 
   /**
-   * 裁定到達の調査記録 (契約 19、ADR-0030)。optional。request とは別の場所へ plain write し、
+   * 裁定到達の調査記録 (契約 19)。optional。core は ackMs が slowThresholdMs を超えた裁定だけを渡す。request とは別の場所へ plain write し、
    * responsed をサーバ採番時刻で付ける (端末時計・transaction 内の解決値は不可)。
    * requests 購読へイベントを流さない。prune 対象外。失敗は reject してよく core が握りつぶす
    */
-  inspectResponse?(id: string, record: { requested: number; responsedBy: Peer['id']; epoch: number; seq: number; snapshotBytes: number }): Promise<void>
+  inspectResponse?(id: string, record: { requested: number; responsedBy: Peer['id']; epoch: number; seq: number; snapshotBytes: number; ackMs: number }): Promise<void>
 
   subscribeRequests(
     options: { after?: string },  // NOTE: core は v2 (seq 順序) では使わない。prune 済み transport 向けに残置 (ADR-0002 Decision 5)
@@ -979,7 +990,7 @@ export type SynquxTransport = SnapshotStore & {
 | interface | firebase RTDB での実装 | 移植元の対応物 |
 | --- | --- | --- |
 | `connect` / presence | 匿名 auth + `.info/connected` 常駐監視 + `onDisconnect().remove()`。切断後の復帰では同じ id / 初回 `connected` で自動再登録 | `subscribe-connections.ts` / `register-connection.ts` |
-| `updateSelf` | 自 presence ref への `update()`。session に更新値を保持し、切断復帰時も同じ role で再登録 | `toggleGuestConnection` 相当 |
+| `updateSelf` | 自 presence ref への `update()`。session に更新値を保持し、切断復帰時も同じ role / slow で再登録。patch にある属性だけを書き、`slow: false` は key を消す | `toggleGuestConnection` 相当 |
 | `heartbeat` | 自 presence ref へ `update({ lastSeenAt: serverTimestamp() })`。再登録時も serverTimestamp で焼き直す | なし (ADR-0016 で新設) |
 | `demotePeer` | 対象 presence ref の存在確認後に `update({ role: 'guest' })` (update は消えた path を再生成するため。競合で生まれる {role} だけの孤児は guest role のため host 候補にならず不活性) | なし (ADR-0016 で新設) |
 | `serverNow` | `.info/serverTimeOffset` 補正 | `currentServerTimestamp()` |

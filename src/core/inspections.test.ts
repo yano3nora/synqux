@@ -6,8 +6,9 @@ import type { SynquxTransport } from './types.js'
 const GROUP_ID = 'group-inspections'
 
 /**
- * 裁定到達の調査記録 (transport 契約 19、ADR-0030)。host は最後に subscribe
- * した端末 (a)。既定で裁定ごとに 1 件残り、correctness には影響しない
+ * 裁定到達の調査記録 (transport 契約 19)。host は最後に subscribe した端末 (a)。
+ * ack 待ちがしきい値を超えた裁定だけが残り、correctness には影響しない。
+ * しきい値の判定は host-slow.test.ts が担う。ここでは全ての裁定を遅くする
  */
 describe('inspections (ADR-0030)', () => {
   beforeEach(() => {
@@ -33,22 +34,27 @@ describe('inspections (ADR-0030)', () => {
     return { a, b }
   }
 
-  const dispatchIncrements = async (
+  /** ack を 1.5 秒保留した遅い裁定を count 件流す。request id は hub の連番 */
+  const dispatchSlowIncrements = async (
+    hub: ReturnType<typeof createMemoryHub>,
     client: ReturnType<typeof createHubClient>,
     count: number,
   ) => {
-    for (let index = 0; index < count; index += 1) {
+    for (let index = 1; index <= count; index += 1) {
+      const held = hub.faults.holdAck(index.toString().padStart(12, '0'))
       client.store.dispatch({ type: 'game/increment', payload: 1 })
+      await settle(15)
+      held.release()
       await settle(2)
     }
   }
 
-  it('既定で commit 済みの裁定ごとに 1 件残す (requested / responsedBy / seq / snapshotBytes)', async () => {
+  it('既定で commit 済みの遅い裁定ごとに 1 件残す (requested / responsedBy / seq / snapshotBytes / ackMs)', async () => {
     const hub = createMemoryHub()
     const { a, b } = await arrange(hub)
     const hostId = a.store.getState().synqux.connections.selfId
 
-    await dispatchIncrements(b, 3)
+    await dispatchSlowIncrements(hub, b, 3)
 
     const inspections = hub.inspect
       .inspections(GROUP_ID)
@@ -64,6 +70,7 @@ describe('inspections (ADR-0030)', () => {
       expect(record.responsedBy).toBe(hostId)
       expect(record.epoch).toBe(envelope!.epoch)
       expect(record.responsed).toBeGreaterThanOrEqual(record.requested)
+      expect(record.ackMs).toBe(1500)
     }
     // snapshotBytes は「直前に commit した snapshot」の byte 数。初回は未保存で 0、
     // 以降は裁定ごとの保存を反映する
@@ -78,7 +85,7 @@ describe('inspections (ADR-0030)', () => {
     const hub = createMemoryHub()
     const { a, b } = await arrange(hub, undefined, { inspections: false })
 
-    await dispatchIncrements(b, 2)
+    await dispatchSlowIncrements(hub, b, 2)
 
     expect(a.store.getState().game.count).toBe(2)
     expect(b.store.getState().game.count).toBe(2)
@@ -91,7 +98,7 @@ describe('inspections (ADR-0030)', () => {
     const { inspectResponse: _omitted, ...transport } = hub.createTransport()
     const { a, b } = await arrange(hub, transport)
 
-    await dispatchIncrements(b, 2)
+    await dispatchSlowIncrements(hub, b, 2)
 
     expect(a.store.getState().game.count).toBe(2)
     expect(b.store.getState().game.count).toBe(2)
@@ -111,7 +118,7 @@ describe('inspections (ADR-0030)', () => {
     // vitest.setup の console.error 検査を opt-out する (注入エラーは想定内)
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
 
-    await dispatchIncrements(b, 2)
+    await dispatchSlowIncrements(hub, b, 2)
 
     expect(a.store.getState().game.count).toBe(2)
     expect(b.store.getState().game.count).toBe(2)

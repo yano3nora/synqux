@@ -79,6 +79,22 @@ describe('createMemoryHub', () => {
     expect(hub.inspect.peers(GROUP_ID)).toContainEqual(expected)
   })
 
+  it('updateSelf は patch に無い属性を変えない (契約 9)', async () => {
+    const { hub, a, aId } = await connectTwo()
+    const self = () =>
+      hub.inspect.peers(GROUP_ID).find((peer) => peer.id === aId)!
+
+    await a.updateSelf({ role: 'guest' })
+    await a.updateSelf({ slow: true })
+    expect(self()).toMatchObject({ role: 'guest', slow: true })
+
+    await a.updateSelf({ role: 'player' })
+    expect(self()).toMatchObject({ role: 'player', slow: true })
+
+    await a.updateSelf({ slow: false })
+    expect(self()).toMatchObject({ role: 'player', slow: false })
+  })
+
   it('基本フロー: pushRequest と respondRequest を全端末へ非同期配送する', async () => {
     const { a, b, aId } = await connectTwo()
     const addedA: RequestEnvelope[] = []

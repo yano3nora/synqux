@@ -183,6 +183,7 @@ type ClientOptions = Partial<
     CreateSynquxConfig<RootState, GameState, GameAction>,
     | 'mode'
     | 'stallAfterMs'
+    | 'slowThresholdMs'
     | 'canRequest'
     | 'validatorOf'
     | 'localSnapshots'
