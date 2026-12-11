@@ -52,8 +52,11 @@ export type Ordering = {
   /** 観測済み最大 seq と自分の発行高水位の max (gap 検知・購読 barrier の目標)。ADR-0029 */
   maxSeenSeq(): number
 
-  /** 受信 envelope の裁定印を報告する (epoch/seq の観測最大値の追跡) */
-  observe(stamp: { epoch?: number; seq?: number }): void
+  /**
+   * 受信 envelope の裁定印を報告する (epoch/seq の観測最大値の追跡)。
+   * own は自分が裁定した envelope の印。自分の裁定の観測では世代を進めない
+   */
+  observe(stamp: { epoch?: number; seq?: number; own?: boolean }): void
 
   /**
    * host として裁定を始める。観測済み最大 epoch を跨ぐ世代番号を確定して返す
@@ -61,6 +64,20 @@ export type Ordering = {
    * 衝突時の決定性は responsedBy tiebreak が担う (ADR-0002 Decision 2)
    */
   beginHosting(): number
+
+  /**
+   * 保存済み snapshot の fence の epoch を報告する。他の host が checkpoint だけで
+   * 進めた世代は envelope に現れないため、次の採番でこの値も跨ぐ。
+   * 採番にだけ使い、state() の epoch (適用・復元で確定した側) には混ぜない —
+   * 未復元の状態が新しい世代を名乗ると、checkpoint が正史を上書きできてしまう
+   */
+  observeFence(epoch: number): void
+
+  /**
+   * host の任期を終える (降格の観測)。次の beginHosting は、この任期の epoch も
+   * 跨いだ新しい世代になる。任期ごとに epoch を分け、前の任期と区別できるようにする
+   */
+  endHosting(): void
 
   /**
    * 裁定の採番。直列裁定 (自分の発行済み seq が全て適用されてから次を発行) を
@@ -120,6 +137,10 @@ export const createOrdering = (): Ordering => {
   let appliedSeq = 0
   let myEpoch: number | null = null
   let maxSeenEpoch = 0
+  /** 他の host の裁定で観測した最大 epoch。同じ epoch の衝突を次の裁定で跨ぐために持つ */
+  let maxForeignEpoch = 0
+  /** 保存済み snapshot の fence で観測した最大 epoch。採番の下限にだけ使う */
+  let maxFenceEpoch = 0
   /** 観測済み最大 seq (他 host の裁定を含む)。gap の証拠なので retract で消さない */
   let maxObservedSeq = 0
   /** 自分の発行高水位。retractIssue はこれだけを戻す (ADR-0029) */
@@ -197,6 +218,9 @@ export const createOrdering = (): Ordering => {
     observe(stamp) {
       if (stamp.epoch !== undefined) {
         maxSeenEpoch = Math.max(maxSeenEpoch, stamp.epoch)
+        if (!stamp.own) {
+          maxForeignEpoch = Math.max(maxForeignEpoch, stamp.epoch)
+        }
       }
       if (stamp.seq !== undefined) {
         maxObservedSeq = Math.max(maxObservedSeq, stamp.seq)
@@ -206,11 +230,29 @@ export const createOrdering = (): Ordering => {
     beginHosting() {
       // 自分より新しい世代を観測していたら、その世代を跨いで自分の世代を進める。
       // 初回昇格・migration 直後・dual-host 窓からの復帰がすべてこの 1 行に畳まれる
-      if (myEpoch === null || myEpoch <= maxSeenEpoch) {
-        myEpoch = maxSeenEpoch + 1
+      // 同じ epoch を跨ぐのは、他の host が使ったときだけ (dual-host 窓の衝突)。
+      // 自分の裁定の観測で進めると、host が替わらなくても裁定ごとに世代が増える
+      if (
+        myEpoch === null ||
+        myEpoch < maxSeenEpoch ||
+        myEpoch <= maxForeignEpoch ||
+        myEpoch < maxFenceEpoch
+      ) {
+        myEpoch = Math.max(maxSeenEpoch, maxFenceEpoch) + 1
       }
 
       return myEpoch
+    },
+
+    observeFence(epoch) {
+      maxFenceEpoch = Math.max(maxFenceEpoch, epoch)
+    },
+
+    endHosting() {
+      if (myEpoch !== null) {
+        maxSeenEpoch = Math.max(maxSeenEpoch, myEpoch)
+        myEpoch = null
+      }
     },
 
     issueSeq() {

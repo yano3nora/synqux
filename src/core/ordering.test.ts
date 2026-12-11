@@ -52,6 +52,46 @@ describe('createOrdering (ADR-0002)', () => {
       expect(ordering.beginHosting()).toBe(4)
     })
 
+    it('自分の裁定の観測では世代を進めず、他の host の同じ epoch は跨ぐ', () => {
+      const ordering = createOrdering()
+      expect(ordering.beginHosting()).toBe(1)
+
+      // 継続 host は、自分の裁定の封筒も観測する
+      ordering.observe({ epoch: 1, seq: 1, own: true })
+      expect(ordering.beginHosting()).toBe(1)
+
+      // dual-host 窓で他の host が同じ epoch を使ったら、次の裁定で跨ぐ
+      ordering.observe({ epoch: 1, seq: 1 })
+      expect(ordering.beginHosting()).toBe(2)
+    })
+
+    it('endHosting の後の beginHosting は、前の任期の epoch を跨ぐ', () => {
+      const ordering = createOrdering()
+      expect(ordering.beginHosting()).toBe(1)
+      ordering.observe({ epoch: 1, seq: 1, own: true })
+
+      ordering.endHosting()
+      ordering.endHosting() // 非 host の間に何度呼ばれても進まない
+      expect(ordering.beginHosting()).toBe(2)
+    })
+
+    it('fence の epoch は採番で跨ぐが、state の epoch には混ぜない', () => {
+      const ordering = createOrdering()
+      expect(ordering.beginHosting()).toBe(1)
+      ordering.observe({ epoch: 1, seq: 1, own: true })
+
+      // 自分の保存の fence (同じ epoch) では進めない
+      ordering.observeFence(1)
+      expect(ordering.beginHosting()).toBe(1)
+
+      // 降格中に、他の host が checkpoint だけで epoch 2 を保存した
+      ordering.endHosting()
+      ordering.observeFence(2)
+      // 未復元の状態は、古い世代のままである (checkpoint の比較で正史に負ける)
+      expect(ordering.state().epoch).toBe(1)
+      expect(ordering.beginHosting()).toBe(3)
+    })
+
     it('observe は観測済み最大 seq を追跡する', () => {
       const ordering = createOrdering()
       ordering.observe({ seq: 3 })

@@ -1653,6 +1653,9 @@ export const createSynqux = <
           epoch: envelope.ordering.epoch,
           appliedSeq: envelope.ordering.appliedSeq,
         })
+        // 他の host が checkpoint だけで進めた世代は、envelope に現れない。fence の
+        // epoch も観測に数えないと、古い世代で裁定を続けて snapshot が棄却され続ける
+        ordering.observeFence(envelope.ordering.epoch)
       }
     } catch (error) {
       console.error(error)
@@ -1677,14 +1680,27 @@ export const createSynqux = <
       return
     }
     target.syncState.replayDeliveredIds.delete(request.id)
-    ordering.observe({ epoch: request.epoch, seq: request.seq })
+    ordering.observe({
+      epoch: request.epoch,
+      seq: request.seq,
+      own: isOwnResponse(target.store.getState(), request),
+    })
     target.store.dispatch(synquxActions.requestChanged({ request }))
   }
+
+  /** 自分が裁定した envelope か (ordering.observe の own。世代の維持に使う) */
+  const isOwnResponse = (
+    root: TRoot,
+    request: Pick<RequestEnvelope, 'responsedBy'>,
+  ): boolean =>
+    request.responsedBy !== undefined &&
+    request.responsedBy === root.synqux.connections.selfId
 
   /** 降格を観測したら次の昇格で水位を読み直す (fork が走っていない間の降格も拾う) */
   const resetHostRefreshIfDemoted = (root: TRoot): void => {
     if (session !== null && !isSelfHost(root)) {
       session.syncState.hostWatermarkRefreshed = false
+      ordering.endHosting()
     }
   }
 
@@ -1733,6 +1749,7 @@ export const createSynqux = <
             if (adjudicationSession !== null) {
               adjudicationSession.syncState.hostWatermarkRefreshed = false
             }
+            ordering.endHosting()
             await waker.wait(WAKE_FALLBACK_MS)
             continue
           }
@@ -2873,7 +2890,11 @@ export const createSynqux = <
           }
 
           const request = parseEnvelope(envelope)
-          ordering.observe({ epoch: request.epoch, seq: request.seq })
+          ordering.observe({
+            epoch: request.epoch,
+            seq: request.seq,
+            own: isOwnResponse(store.getState(), request),
+          })
 
           // restore タイミング次第で裁定済み request が added で届く。
           // 裁定済みのものは changed 相当として適用側の待機 loop に回す。
@@ -2907,7 +2928,11 @@ export const createSynqux = <
           // (敗者の再裁定など)。replay 印を外して live の発火対象へ戻す
           syncState.replayDeliveredIds.delete(request.id)
 
-          ordering.observe({ epoch: request.epoch, seq: request.seq })
+          ordering.observe({
+            epoch: request.epoch,
+            seq: request.seq,
+            own: isOwnResponse(store.getState(), request),
+          })
           store.dispatch(synquxActions.requestChanged({ request }))
         },
 
@@ -2943,7 +2968,11 @@ export const createSynqux = <
     if (transport.subscribeSnapshotFence) {
       const unsubscribeFence = transport.subscribeSnapshotFence(
         groupId,
-        (fence) => updatePersistedWatermark(syncState, fence),
+        (fence) => {
+          updatePersistedWatermark(syncState, fence)
+          // 他の host の checkpoint が進めた世代を、次の裁定で跨ぐ (refreshHostWatermark と同じ)
+          ordering.observeFence(fence.epoch)
+        },
       )
       cleanups.push(unsubscribeFence)
     }
