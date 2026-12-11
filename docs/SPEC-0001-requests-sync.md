@@ -65,7 +65,7 @@ synqux は、consumer が認証・認可した**協調的な非敵対クライ�
         - 全端末は `selectIsHostSlow` で、現在の host の `slow` を読む。警告の文言と表示は consumer が作る
         - 判定は host かどうかで分けない。host でなくなった端末も、自分で `slow` を false へ戻す
         - false へ戻るのは、最後の遅い ack から約 10 秒後の判定である。presence の配送の時間が、その後に加わる
-        - host でなくなった端末は、別の裁定で適用済みになった respond を、ack を待たずに計測から外す
+        - 降格を観測した端末は、ack を待っている respond をすべて計測から外す。遅れて届いた ack は、判定の値に戻さない
         - `slow` の書き込みも host の上りを通る。警告は遅延と同じだけ遅れて届く
         - `slow` だけの peer の変更では、host は checkpoint を再評価しない。理由: 上りが詰まっている host が、snapshot の保存を増やす
     - **裁定到達の調査記録 (inspections)**: host は、`ackMs` が `slowThresholdMs` を超えた裁定だけを `transport.inspectResponse` で残す。契約 19 である
