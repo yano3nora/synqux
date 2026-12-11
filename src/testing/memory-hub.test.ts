@@ -129,7 +129,7 @@ describe('createMemoryHub', () => {
     const response = a.respondRequest(
       id,
       {
-        epoch: 1,
+        ballot: 1,
         seq: 1,
         responsedBy: aId,
         responsed: 1,
@@ -144,7 +144,7 @@ describe('createMemoryHub', () => {
     expect(changedB).toHaveLength(1)
     expect(changedA[0]).toMatchObject({
       id,
-      epoch: 1,
+      ballot: 1,
       seq: 1,
       responsedBy: aId,
       responsed: 1,
@@ -206,7 +206,7 @@ describe('createMemoryHub', () => {
     const response = a.respondRequest(
       id,
       {
-        epoch: 1,
+        ballot: 1,
         seq: 1,
         responsedBy: aId,
         responsed: 1,
@@ -265,7 +265,7 @@ describe('createMemoryHub', () => {
     const response = a.respondRequest(
       id,
       {
-        epoch: 1,
+        ballot: 1,
         seq: 1,
         responsedBy: aId,
         responsed: 1,
@@ -443,7 +443,7 @@ describe('createMemoryHub', () => {
       .respondRequest(
         id,
         {
-          epoch: 1,
+          ballot: 1,
           seq: 1,
           responsedBy: aId,
           responsed: 1,
@@ -476,7 +476,7 @@ describe('createMemoryHub', () => {
     )
     const { id } = await a.pushRequest(createEnvelope({ requestedBy: aId }))
     const patch = {
-      epoch: 1,
+      ballot: 1,
       seq: 1,
       responsedBy: aId,
       responsed: 1,
@@ -513,7 +513,7 @@ describe('createMemoryHub', () => {
     )
     const { id } = await a.pushRequest(createEnvelope({ requestedBy: aId }))
     const patch = {
-      epoch: 1,
+      ballot: 1,
       seq: 1,
       responsedBy: aId,
       responsed: 1,
@@ -539,54 +539,54 @@ describe('createMemoryHub', () => {
     hub.faults.failSnapshot({ times: 2 })
 
     await expect(
-      a.saveSnapshot('snapshot', 'first', { epoch: 1, appliedSeq: 1 }),
+      a.saveSnapshot('snapshot', 'first', { ballot: 1, appliedSeq: 1 }),
     ).rejects.toThrow('Injected saveSnapshot failure')
     await expect(
-      a.saveSnapshot('snapshot', 'second', { epoch: 1, appliedSeq: 2 }),
+      a.saveSnapshot('snapshot', 'second', { ballot: 1, appliedSeq: 2 }),
     ).rejects.toThrow('Injected saveSnapshot failure')
     expect(hub.inspect.snapshot('snapshot')).toBeNull()
 
     await expect(
-      a.saveSnapshot('snapshot', 'third', { epoch: 1, appliedSeq: 3 }),
+      a.saveSnapshot('snapshot', 'third', { ballot: 1, appliedSeq: 3 }),
     ).resolves.toBe(true)
     expect(hub.inspect.snapshot('snapshot')).toBe('third')
   })
 
-  it('saveSnapshot: (epoch, appliedSeq) fence の後退を棄却し、同値と前進を受理する', async () => {
+  it('saveSnapshot: (ballot, appliedSeq) fence の後退を棄却し、同値と前進を受理する', async () => {
     const { hub, a } = await connectTwo()
 
     await expect(
-      a.saveSnapshot('snapshot', 'baseline', { epoch: 2, appliedSeq: 3 }),
+      a.saveSnapshot('snapshot', 'baseline', { ballot: 2, appliedSeq: 3 }),
     ).resolves.toBe(true)
     await expect(
-      a.saveSnapshot('snapshot', 'lower-epoch', {
-        epoch: 1,
+      a.saveSnapshot('snapshot', 'lower-ballot', {
+        ballot: 1,
         appliedSeq: 999,
       }),
     ).resolves.toBe(false)
     await expect(
-      a.saveSnapshot('snapshot', 'lower-seq', { epoch: 2, appliedSeq: 2 }),
+      a.saveSnapshot('snapshot', 'lower-seq', { ballot: 2, appliedSeq: 2 }),
     ).resolves.toBe(false)
     expect(hub.inspect.snapshot('snapshot')).toBe('baseline')
 
     await expect(
-      a.saveSnapshot('snapshot', 'equal', { epoch: 2, appliedSeq: 3 }),
+      a.saveSnapshot('snapshot', 'equal', { ballot: 2, appliedSeq: 3 }),
     ).resolves.toBe(true)
     expect(hub.inspect.snapshot('snapshot')).toBe('equal')
 
     await expect(
       a.saveSnapshot('snapshot', 'forward-seq', {
-        epoch: 2,
+        ballot: 2,
         appliedSeq: 4,
       }),
     ).resolves.toBe(true)
     await expect(
-      a.saveSnapshot('snapshot', 'forward-epoch', {
-        epoch: 3,
+      a.saveSnapshot('snapshot', 'forward-ballot', {
+        ballot: 3,
         appliedSeq: 0,
       }),
     ).resolves.toBe(true)
-    expect(hub.inspect.snapshot('snapshot')).toBe('forward-epoch')
+    expect(hub.inspect.snapshot('snapshot')).toBe('forward-ballot')
   })
 
   it('faults.holdSnapshot: 書き込みを保留順に解放し、端末のプロセス死後も着地させる', async () => {
@@ -595,11 +595,11 @@ describe('createMemoryHub', () => {
     const resolved: string[] = []
 
     const first = a.saveSnapshot('snapshot', 'first', {
-      epoch: 1,
+      ballot: 1,
       appliedSeq: 1,
     })
     const second = a.saveSnapshot('snapshot', 'second', {
-      epoch: 1,
+      ballot: 1,
       appliedSeq: 2,
     })
     void Promise.resolve(first).then(() => resolved.push('first'))
@@ -632,7 +632,7 @@ describe('createMemoryHub', () => {
 
     const first = a.respondRequest(
       id,
-      { epoch: 1, seq: 1, responsedBy: aId, responsed: 1, result: null },
+      { ballot: 1, seq: 1, responsedBy: aId, responsed: 1, result: null },
       null,
     )
     await flushDeliveries()
@@ -642,21 +642,21 @@ describe('createMemoryHub', () => {
     // 未裁定として観測した別 host の裁定は棄却され、changed も配送されない
     const stale = b.respondRequest(
       id,
-      { epoch: 2, seq: 1, responsedBy: bId, responsed: 2, result: null },
+      { ballot: 2, seq: 1, responsedBy: bId, responsed: 2, result: null },
       null,
     )
     await flushDeliveries()
     await expect(stale).resolves.toMatchObject({
       committed: false,
-      current: { id, epoch: 1, seq: 1, responsedBy: aId },
+      current: { id, ballot: 1, seq: 1, responsedBy: aId },
     })
     expect(hub.inspect.requests(GROUP_ID)[0]?.responsedBy).toBe(aId)
     expect(changed).toHaveLength(1)
 
-    // 同一 (epoch, seq, responsedBy) の再送は冪等に受理する (ADR-0010 Decision 2)
+    // 同一 (ballot, seq, responsedBy) の再送は冪等に受理する (ADR-0010 Decision 2)
     const resend = a.respondRequest(
       id,
-      { epoch: 1, seq: 1, responsedBy: aId, responsed: 1, result: null },
+      { ballot: 1, seq: 1, responsedBy: aId, responsed: 1, result: null },
       null,
     )
     await flushDeliveries()
@@ -665,13 +665,13 @@ describe('createMemoryHub', () => {
     // 観測済みの旧 response を expected に渡す敗者の再裁定は受理する
     const readjudicated = b.respondRequest(
       id,
-      { epoch: 2, seq: 2, responsedBy: bId, responsed: 3, result: null },
-      { epoch: 1, seq: 1 },
+      { ballot: 2, seq: 2, responsedBy: bId, responsed: 3, result: null },
+      { ballot: 1, seq: 1 },
     )
     await flushDeliveries()
     await expect(readjudicated).resolves.toEqual({ committed: true })
     expect(hub.inspect.requests(GROUP_ID)[0]).toMatchObject({
-      epoch: 2,
+      ballot: 2,
       seq: 2,
       responsedBy: bId,
     })
@@ -683,7 +683,7 @@ describe('createMemoryHub', () => {
     const first = a.respondRequest(
       id,
       {
-        epoch: 1,
+        ballot: 1,
         seq: 1,
         responsedBy: aId,
         responsed: 1,
@@ -699,13 +699,13 @@ describe('createMemoryHub', () => {
     const second = a.respondRequest(
       id,
       {
-        epoch: 2,
+        ballot: 2,
         seq: 1,
         responsedBy: bId,
         responsed: 1,
         result: null,
       },
-      { epoch: 1, seq: 1 },
+      { ballot: 1, seq: 1 },
     )
     await flushDeliveries()
     await second
@@ -729,7 +729,7 @@ describe('createMemoryHub', () => {
     const firstResponse = a.respondRequest(
       first.id,
       {
-        epoch: 1,
+        ballot: 1,
         seq: 1,
         responsedBy: aId,
         responsed: 1,
@@ -740,7 +740,7 @@ describe('createMemoryHub', () => {
     const secondResponse = a.respondRequest(
       second.id,
       {
-        epoch: 1,
+        ballot: 1,
         seq: 3,
         responsedBy: aId,
         responsed: 1,
@@ -839,7 +839,7 @@ describe('createMemoryHub', () => {
       transport.respondRequest(
         '000000000001',
         {
-          epoch: 1,
+          ballot: 1,
           seq: 1,
           responsedBy: 'peer-x',
           responsed: 1,
@@ -856,7 +856,7 @@ describe('createMemoryHub', () => {
       ),
     ).toThrow('not connected')
     await expect(
-      transport.saveSnapshot('key', 'payload', { epoch: 1, appliedSeq: 1 }),
+      transport.saveSnapshot('key', 'payload', { ballot: 1, appliedSeq: 1 }),
     ).rejects.toThrow('not connected')
     await expect(transport.loadSnapshot('key')).rejects.toThrow('not connected')
   })
@@ -902,7 +902,7 @@ describe('createMemoryHub', () => {
 
   it('subscribeSnapshotFence: server 確定値だけを配送し、hold 中は配送しない (契約 13)', async () => {
     const { hub, a, b, aId } = await connectTwo()
-    const fences: { epoch: number; appliedSeq: number }[] = []
+    const fences: { ballot: number; appliedSeq: number }[] = []
 
     const unsubscribe = b.subscribeSnapshotFence!('key', (fence) =>
       fences.push(fence),
@@ -910,13 +910,13 @@ describe('createMemoryHub', () => {
     await flushDeliveries()
     expect(fences).toEqual([])
 
-    await a.saveSnapshot('key', 'p1', { epoch: 1, appliedSeq: 1 })
+    await a.saveSnapshot('key', 'p1', { ballot: 1, appliedSeq: 1 })
     await flushDeliveries()
-    expect(fences).toEqual([{ epoch: 1, appliedSeq: 1 }])
+    expect(fences).toEqual([{ ballot: 1, appliedSeq: 1 }])
 
     // 保存が保留されている間は「server 確定」していないため配送されない
     const held = hub.faults.holdSnapshot(aId)
-    const saving = a.saveSnapshot('key', 'p2', { epoch: 1, appliedSeq: 2 })
+    const saving = a.saveSnapshot('key', 'p2', { ballot: 1, appliedSeq: 2 })
     await flushDeliveries()
     expect(fences).toHaveLength(1)
 
@@ -924,33 +924,33 @@ describe('createMemoryHub', () => {
     await expect(saving).resolves.toBe(true)
     await flushDeliveries()
     expect(fences).toEqual([
-      { epoch: 1, appliedSeq: 1 },
-      { epoch: 1, appliedSeq: 2 },
+      { ballot: 1, appliedSeq: 1 },
+      { ballot: 1, appliedSeq: 2 },
     ])
 
     // fence 後退の棄却 (false) では配送しない
     await expect(
-      a.saveSnapshot('key', 'stale', { epoch: 1, appliedSeq: 1 }),
+      a.saveSnapshot('key', 'stale', { ballot: 1, appliedSeq: 1 }),
     ).resolves.toBe(false)
     await flushDeliveries()
     expect(fences).toHaveLength(2)
 
     unsubscribe()
-    await a.saveSnapshot('key', 'p3', { epoch: 1, appliedSeq: 3 })
+    await a.saveSnapshot('key', 'p3', { ballot: 1, appliedSeq: 3 })
     await flushDeliveries()
     expect(fences).toHaveLength(2)
   })
 
   it('subscribeSnapshotFence: 購読開始時に保存済み fence を初期値として配送する', async () => {
     const { a, b } = await connectTwo()
-    await a.saveSnapshot('key', 'p1', { epoch: 2, appliedSeq: 5 })
+    await a.saveSnapshot('key', 'p1', { ballot: 2, appliedSeq: 5 })
     await flushDeliveries()
 
-    const fences: { epoch: number; appliedSeq: number }[] = []
+    const fences: { ballot: number; appliedSeq: number }[] = []
     b.subscribeSnapshotFence!('key', (fence) => fences.push(fence))
     expect(fences).toEqual([])
     await flushDeliveries()
 
-    expect(fences).toEqual([{ epoch: 2, appliedSeq: 5 }])
+    expect(fences).toEqual([{ ballot: 2, appliedSeq: 5 }])
   })
 })

@@ -10,14 +10,14 @@ const isStoredSnapshot = (value: unknown): value is StoredSnapshot => {
   const candidate = value as Partial<StoredSnapshot>
   return (
     typeof candidate.payload === 'string' &&
-    typeof candidate.fence?.epoch === 'number' &&
+    typeof candidate.fence?.ballot === 'number' &&
     typeof candidate.fence.appliedSeq === 'number'
   )
 }
 
 const acceptsFence = (stored: SnapshotFence, next: SnapshotFence): boolean =>
-  next.epoch > stored.epoch ||
-  (next.epoch === stored.epoch && next.appliedSeq >= stored.appliedSeq)
+  next.ballot > stored.ballot ||
+  (next.ballot === stored.ballot && next.appliedSeq >= stored.appliedSeq)
 
 /**
  * localStorage 実装の SnapshotStore (standalone 用の既定実装)

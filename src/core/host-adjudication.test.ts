@@ -119,7 +119,7 @@ describe('host 裁定 lifecycle', () => {
 
     // 契約 18: b の裁定は棄却され、返ってきた確定済み裁定を適用して追いつく
     expect(hub.inspect.requests(GROUP_ID)[0]).toMatchObject({
-      epoch: frozen?.epoch,
+      ballot: frozen?.ballot,
       seq: frozen?.seq,
       responsedBy: 'peer-3',
       responsed: frozen?.responsed,
@@ -357,7 +357,7 @@ describe('host 裁定 lifecycle', () => {
     await settle()
 
     // b だけ c の presence を失った dual-host 窓を作る。peer id の大きい c が
-    // 同 epoch の tiebreak で勝つため、b の request を決定的に敗者化できる。
+    // 同 ballot の tiebreak で勝つため、b の request を決定的に敗者化できる。
     b.store.dispatch(synquxActions.peerRemoved('peer-3'))
     expect(selectIsHost(b.store.getState())).toBe(true)
     expect(selectIsHost(c.store.getState())).toBe(true)

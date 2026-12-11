@@ -224,8 +224,8 @@ export function createMemoryHub(): MemoryHub {
     if (
       stored !== undefined &&
       !(
-        fence.epoch > stored.fence.epoch ||
-        (fence.epoch === stored.fence.epoch &&
+        fence.ballot > stored.fence.ballot ||
+        (fence.ballot === stored.fence.ballot &&
           fence.appliedSeq >= stored.fence.appliedSeq)
       )
     ) {
@@ -592,7 +592,7 @@ export function createMemoryHub(): MemoryHub {
         }
         const updated: RequestEnvelope = {
           ...current,
-          epoch: patch.epoch,
+          ballot: patch.ballot,
           seq: patch.seq,
           responsedBy: patch.responsedBy,
           responsed: patch.responsed,

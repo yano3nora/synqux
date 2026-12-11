@@ -47,13 +47,13 @@
 
 ## Domains
 - `request`
-    - client の action を host へ判定依頼するための封筒。`requestedBy` / `result` と、裁定後は `(epoch, seq)` を持つ
+    - client の action を host へ判定依頼するための封筒。`requestedBy` / `result` と、裁定後は `(ballot, seq)` を持つ
 - `response`
     - host による request への裁定。受理なら全端末が action を適用、拒否なら `result` の通知のみ
 - `host`
     - 同期グループの単一権威。接続端末プールから決定的に導出され、離脱時は自動で移譲される (host migration)
-- `seq` / `epoch`
-    - host が裁定時に採番する適用順連番と host 世代番号 (fencing)。封筒に焼かれた seq が「実際に適用された順序」の ground truth であり、「appliedSeq + 1 を適用する」線形化の基盤 (ADR-0002)
+- `seq` / `ballot`
+    - host が裁定時に採番する適用順連番と、裁定の試行ごとに進む番号 (fencing)。ballot は host の任期の番号ではなく、host が替わらなくても進む。host の交代は `responsedBy` の変化で読む。封筒に焼かれた seq が「実際に適用された順序」の ground truth であり、「appliedSeq + 1 を適用する」線形化の基盤 (ADR-0002)
 - `snapshot`
     - host が永続化する同期対象 state の全量コピー。途中参加・リロード時の restore 起点
 - `transport`

@@ -36,13 +36,13 @@ const createStubTransport = () => {
     async (
       _id: string,
       _patch: {
-        epoch: number
+        ballot: number
         seq: number
         responsedBy: string
         responsed: number
         result: string | null
       },
-      _expected: { epoch: number; seq: number } | null,
+      _expected: { ballot: number; seq: number } | null,
     ): Promise<{ committed: true }> => ({ committed: true }),
   )
   const saveSnapshot = vi.fn(
@@ -105,13 +105,13 @@ const successResult = (request: PendingRequest): Result => ({
 // host による裁定済み request (changed で受信する形) を再現
 const responded = (
   request: PendingRequest,
-  stamp: { epoch?: number; seq: number; by?: string },
+  stamp: { ballot?: number; seq: number; by?: string },
   over: Partial<PendingRequest> = {},
 ): PendingRequest => ({
   ...request,
   responsedBy: stamp.by ?? SELF,
   responsed: 1700000001000 + stamp.seq,
-  epoch: stamp.epoch ?? 1,
+  ballot: stamp.ballot ?? 1,
   seq: stamp.seq,
   result: successResult(request),
   ...over,
@@ -139,7 +139,7 @@ const echoResponses = (fixture: Fixture, options?: { ackDelayMs?: number }) => {
     const [id, patch] = args as [
       string,
       {
-        epoch: number
+        ballot: number
         seq: number
         responsedBy: string
         responsed: number
@@ -154,7 +154,7 @@ const echoResponses = (fixture: Fixture, options?: { ackDelayMs?: number }) => {
           ...pending!,
           responsedBy: patch.responsedBy,
           responsed: patch.responsed,
-          epoch: patch.epoch,
+          ballot: patch.ballot,
           seq: patch.seq,
           result: patch.result
             ? (JSON.parse(patch.result) as Result)
@@ -220,7 +220,7 @@ describe('actionRequestMiddleware', () => {
 })
 
 describe('host 裁定 fork (requestListener)', () => {
-  it('正常系: reducer を試し実行して (epoch, seq) を採番・response し、snapshot を永続化する', async () => {
+  it('正常系: reducer を試し実行して (ballot, seq) を採番・response し、snapshot を永続化する', async () => {
     const { store, respondRequest, saveSnapshot } = await setupSelfAsHost()
     const request = makeRequest({ type: 'game/increment', payload: 1 })
 
@@ -231,7 +231,7 @@ describe('host 裁定 fork (requestListener)', () => {
     const [id, patch] = respondRequest.mock.calls[0]!
     expect(id).toBe(request.id)
     expect(patch.responsedBy).toBe(SELF)
-    expect(patch.epoch).toBe(1) // 初回昇格の世代
+    expect(patch.ballot).toBe(1) // 初回の裁定の ballot
     expect(patch.seq).toBe(1) // 採番は appliedSeq + 1
     // 裁定時刻 (serverNow 基準) が封筒へ焼かれる (ADR-0008)
     expect(typeof patch.responsed).toBe('number')
@@ -245,7 +245,7 @@ describe('host 裁定 fork (requestListener)', () => {
           hash: request.action.meta?.hash,
           responsedBy: SELF,
           responsed: patch.responsed,
-          epoch: 1,
+          ballot: 1,
           seq: 1,
         },
       },
@@ -266,7 +266,7 @@ describe('host 裁定 fork (requestListener)', () => {
     expect(snapshot.ordering.appliedSeq).toBe(1)
     expect(snapshot.ordering.applied[1]).toBe(request.id)
     expect(saveSnapshot.mock.calls[0]?.[2]).toEqual({
-      epoch: 1,
+      ballot: 1,
       appliedSeq: 1,
     })
   })
@@ -422,12 +422,12 @@ describe('host 裁定 fork (requestListener)', () => {
     const loser = makeRequest({ type: 'game/increment', payload: 10 })
     fixture.store.dispatch(
       synquxActions.requestChanged({
-        request: responded(winner, { epoch: 1, seq: 1, by: 'zzz-host' }),
+        request: responded(winner, { ballot: 1, seq: 1, by: 'zzz-host' }),
       }),
     )
     fixture.store.dispatch(
       synquxActions.requestChanged({
-        request: responded(loser, { epoch: 1, seq: 1, by: 'aaa-host' }),
+        request: responded(loser, { ballot: 1, seq: 1, by: 'aaa-host' }),
       }),
     )
     await vi.advanceTimersByTimeAsync(1000)
@@ -531,7 +531,7 @@ describe('適用 fork (responseListener)', () => {
     expect(store.getState().game.count).toBe(1)
   })
 
-  it('【fencing】同一 seq の衝突は epoch 優先の決定的 tiebreak で勝者を選ぶ', async () => {
+  it('【fencing】同一 seq の衝突は ballot 優先の決定的 tiebreak で勝者を選ぶ', async () => {
     const stub = createStubTransport()
     const client = createClient(stub.transport)
     await client.sync.subscribe({ store: client.store, groupId: GROUP_ID })
@@ -550,20 +550,20 @@ describe('適用 fork (responseListener)', () => {
     const oldGen = makeRequest({ type: 'game/increment', payload: 1 })
     const newGen = makeRequest({ type: 'game/increment', payload: 10 })
 
-    // responsedBy 辞書順では oldGen ('zzz') が勝つが、epoch は newGen が新しい
+    // responsedBy 辞書順では oldGen ('zzz') が勝つが、ballot は newGen が新しい
     client.store.dispatch(
       synquxActions.requestChanged({
-        request: responded(oldGen, { epoch: 1, seq: 1, by: 'zzz-host' }),
+        request: responded(oldGen, { ballot: 1, seq: 1, by: 'zzz-host' }),
       }),
     )
     client.store.dispatch(
       synquxActions.requestChanged({
-        request: responded(newGen, { epoch: 2, seq: 1, by: 'aaa-host' }),
+        request: responded(newGen, { ballot: 2, seq: 1, by: 'aaa-host' }),
       }),
     )
     await vi.advanceTimersByTimeAsync(400)
 
-    // epoch が新しい方が勝者 (世代 tiebreak が responsedBy より優先)
+    // ballot が新しい方が勝者 (ballot の tiebreak が responsedBy より優先)
     expect(client.store.getState().game.log).toEqual(['increment:10'])
     expect(client.store.getState().game.count).toBe(10)
   })

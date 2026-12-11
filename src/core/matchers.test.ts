@@ -23,7 +23,7 @@ describe('isDeliveredSyncedAction', () => {
     dispatched: 1,
     responsedBy: 'peer-host',
     responsed: 2,
-    epoch: 1,
+    ballot: 1,
     seq: 3,
   }
 
@@ -42,7 +42,7 @@ describe('isDeliveredSyncedAction', () => {
     'dispatched',
     'responsedBy',
     'responsed',
-    'epoch',
+    'ballot',
     'seq',
   ] as const)('%s がなければ false', (missing) => {
     const action: UnknownAction = {

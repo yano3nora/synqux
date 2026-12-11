@@ -69,7 +69,7 @@ const regenerateActionMeta = <TAction extends Action>(
     requestedBy: _requestedBy,
     responsedBy: _responsedBy,
     responsed: _responsed,
-    epoch: _epoch,
+    ballot: _ballot,
     seq: _seq,
     replay: _replay,
     root: _root,

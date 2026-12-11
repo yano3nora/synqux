@@ -511,7 +511,7 @@ describe('firebaseTransport', () => {
     h.pushKeys.push('conn-1')
     const { transport } = await connect()
     const patch = {
-      epoch: 1,
+      ballot: 1,
       seq: 5,
       responsedBy: 'conn-1',
       responsed: 1,
@@ -552,7 +552,7 @@ describe('firebaseTransport', () => {
       v: 1,
       action: { type: 'x' },
       requestedBy: 'conn-2',
-      epoch: 1,
+      ballot: 1,
       seq: 5,
       responsedBy: 'conn-1',
       responsed: 1,
@@ -562,7 +562,7 @@ describe('firebaseTransport', () => {
       updater({
         v: 1,
         requestedBy: 'conn-2',
-        epoch: 1,
+        ballot: 1,
         seq: 5,
         responsedBy: 'conn-9',
       }),
@@ -589,7 +589,7 @@ describe('firebaseTransport', () => {
     h.transactionValues.push({
       v: 1,
       requestedBy: 'conn-2',
-      epoch: 1,
+      ballot: 1,
       seq: 5,
       responsedBy: 'conn-9',
       responsed: 7,
@@ -602,7 +602,7 @@ describe('firebaseTransport', () => {
         v: 1,
         id: 'req-9',
         requestedBy: 'conn-2',
-        epoch: 1,
+        ballot: 1,
         seq: 5,
         responsedBy: 'conn-9',
         responsed: 7,
@@ -621,7 +621,13 @@ describe('firebaseTransport', () => {
     await expect(
       transport.respondRequest(
         'req-9',
-        { epoch: 1, seq: 5, responsedBy: 'conn-1', responsed: 1, result: null },
+        {
+          ballot: 1,
+          seq: 5,
+          responsedBy: 'conn-1',
+          responsed: 1,
+          result: null,
+        },
         null,
       ),
     ).rejects.toThrow('session changed')
@@ -748,7 +754,7 @@ describe('firebaseTransport', () => {
 
     await expect(
       transport.saveSnapshot(GROUP_ID, '{"v":1}', {
-        epoch: 2,
+        ballot: 2,
         appliedSeq: 3,
       }),
     ).resolves.toBe(true)
@@ -758,38 +764,38 @@ describe('firebaseTransport', () => {
     ]
     expect(target.path).toBe(`games/${GROUP_ID}`)
     expect(updater(null)).toEqual({
-      fence: { epoch: 2, appliedSeq: 3 },
+      fence: { ballot: 2, appliedSeq: 3 },
       payload: '{"v":1}',
     })
     expect(updater('{"v":0}')).toEqual({
-      fence: { epoch: 2, appliedSeq: 3 },
+      fence: { ballot: 2, appliedSeq: 3 },
       payload: '{"v":1}',
     })
     expect(
       updater({
-        fence: { epoch: 3, appliedSeq: 1 },
+        fence: { ballot: 3, appliedSeq: 1 },
         payload: 'newer',
       }),
     ).toBeUndefined()
 
     h.transactionValues.push({
-      fence: { epoch: 2, appliedSeq: 4 },
+      fence: { ballot: 2, appliedSeq: 4 },
       payload: 'newer',
     })
     await expect(
       transport.saveSnapshot(GROUP_ID, 'stale', {
-        epoch: 2,
+        ballot: 2,
         appliedSeq: 3,
       }),
     ).resolves.toBe(false)
 
     h.transactionValues.push({
-      fence: { epoch: 2, appliedSeq: 3 },
+      fence: { ballot: 2, appliedSeq: 3 },
       payload: 'same-fence',
     })
     await expect(
       transport.saveSnapshot(GROUP_ID, 'idempotent', {
-        epoch: 2,
+        ballot: 2,
         appliedSeq: 3,
       }),
     ).resolves.toBe(true)
@@ -802,7 +808,7 @@ describe('firebaseTransport', () => {
     h.getMock.mockResolvedValueOnce({
       exists: () => true,
       val: () => ({
-        fence: { epoch: 1, appliedSeq: 1 },
+        fence: { ballot: 1, appliedSeq: 1 },
         payload: '{"v":1}',
       }),
     })
@@ -975,7 +981,7 @@ describe('firebaseTransport', () => {
     const { transport } = await connect()
 
     await transport.saveSnapshot(GROUP_ID, '{"v":1}', {
-      epoch: 1,
+      ballot: 1,
       appliedSeq: 1,
     })
 
@@ -994,7 +1000,7 @@ describe('firebaseTransport', () => {
     await transport.inspectResponse!('req-1', {
       requested: 1_000,
       responsedBy: selfId,
-      epoch: 1,
+      ballot: 1,
       seq: 2,
       snapshotBytes: 345,
       ackMs: 1_500,
@@ -1009,7 +1015,7 @@ describe('firebaseTransport', () => {
     expect(value).toEqual({
       requested: 1_000,
       responsedBy: selfId,
-      epoch: 1,
+      ballot: 1,
       seq: 2,
       snapshotBytes: 345,
       ackMs: 1_500,
@@ -1036,12 +1042,12 @@ describe('firebaseTransport', () => {
     expect(fenceCall).toBeDefined()
     const callback = fenceCall![1]
 
-    callback({ val: () => ({ epoch: 2, appliedSeq: 3 }) })
-    expect(handler).toHaveBeenCalledWith({ epoch: 2, appliedSeq: 3 })
+    callback({ val: () => ({ ballot: 2, appliedSeq: 3 }) })
+    expect(handler).toHaveBeenCalledWith({ ballot: 2, appliedSeq: 3 })
 
     // 未保存 (null) や壊れた形は配送しない
     callback({ val: () => null })
-    callback({ val: () => ({ epoch: 'broken' }) })
+    callback({ val: () => ({ ballot: 'broken' }) })
     expect(handler).toHaveBeenCalledTimes(1)
   })
 
@@ -1144,7 +1150,7 @@ describe('firebaseTransport', () => {
         cleanup: 'disconnect',
       },
     )
-    watcher.callback({ val: () => false }) // await 中の切断 (epoch 進行)
+    watcher.callback({ val: () => false }) // await 中の切断 (ballot 進行)
     releaseRemove()
     await publishing
 

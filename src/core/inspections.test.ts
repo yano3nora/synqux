@@ -68,7 +68,7 @@ describe('inspections (ADR-0030)', () => {
       expect(envelope).toBeDefined()
       expect(record.requested).toBe(envelope!.requested)
       expect(record.responsedBy).toBe(hostId)
-      expect(record.epoch).toBe(envelope!.epoch)
+      expect(record.ballot).toBe(envelope!.ballot)
       expect(record.responsed).toBeGreaterThanOrEqual(record.requested)
       expect(record.ackMs).toBe(1500)
     }

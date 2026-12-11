@@ -24,7 +24,7 @@ const persistedListener = (
 })
 
 /**
- * `fire: 'persisted'` (ADR-0021 Decision 3): effect の実行を「裁定印 (epoch, seq)
+ * `fire: 'persisted'` (ADR-0021 Decision 3): effect の実行を「裁定印 (ballot, seq)
  * 以上の snapshot 耐久化 (persisted watermark)」まで遅延する
  */
 describe("fire: 'persisted' (ADR-0021 Decision 3)", () => {

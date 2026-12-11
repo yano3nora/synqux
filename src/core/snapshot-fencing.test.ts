@@ -62,7 +62,9 @@ describe('snapshot fencing', () => {
     expect(afterDelayedWrite.ordering.appliedSeq).toBe(
       afterMigration.ordering.appliedSeq,
     )
-    expect(afterDelayedWrite.ordering.epoch).toBe(afterMigration.ordering.epoch)
+    expect(afterDelayedWrite.ordering.ballot).toBe(
+      afterMigration.ordering.ballot,
+    )
 
     const d = createHubClient(hub)
     await subscribeSettled(d, { groupId: GROUP_ID })
@@ -82,7 +84,7 @@ describe('snapshot fencing', () => {
     transport.loadSnapshot = async () =>
       buildSnapshotPayload({
         synced: { result: null, count: 201, log: [] },
-        ordering: { epoch: 1, appliedSeq: 201, applied: {} },
+        ordering: { ballot: 1, appliedSeq: 201, applied: {} },
       })
     transport.saveSnapshot = vi.fn(async () => false)
     const client = createClient(transport, { devDeterminismCheck: false })

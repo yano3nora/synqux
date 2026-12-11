@@ -39,14 +39,14 @@ const isStoredSnapshot = (value: unknown): value is StoredSnapshot => {
   const candidate = value as Partial<StoredSnapshot>
   return (
     typeof candidate.payload === 'string' &&
-    typeof candidate.fence?.epoch === 'number' &&
+    typeof candidate.fence?.ballot === 'number' &&
     typeof candidate.fence.appliedSeq === 'number'
   )
 }
 
 const acceptsFence = (stored: SnapshotFence, next: SnapshotFence): boolean =>
-  next.epoch > stored.epoch ||
-  (next.epoch === stored.epoch && next.appliedSeq >= stored.appliedSeq)
+  next.ballot > stored.ballot ||
+  (next.ballot === stored.ballot && next.appliedSeq >= stored.appliedSeq)
 
 /**
  * RTDB の key に使えない文字 (パス区切り `/` を含む)。groupId はそのまま
@@ -520,7 +520,7 @@ export const firebaseTransport = (
       ): Record<string, unknown> => {
         const next: Record<string, unknown> = {
           ...stored,
-          epoch: patch.epoch,
+          ballot: patch.ballot,
           seq: patch.seq,
           responsedBy: patch.responsedBy,
           responsed: patch.responsed,
@@ -548,7 +548,7 @@ export const firebaseTransport = (
               return undefined
             }
             const stored = current as Record<string, unknown> &
-              Pick<RequestEnvelope, 'epoch' | 'seq' | 'responsedBy'>
+              Pick<RequestEnvelope, 'ballot' | 'seq' | 'responsedBy'>
             if (!acceptsResponse(stored, patch, expected)) {
               return undefined
             }
@@ -777,10 +777,10 @@ export const firebaseTransport = (
         (snap) => {
           const value = snap.val() as Partial<SnapshotFence> | null
           if (
-            typeof value?.epoch === 'number' &&
+            typeof value?.ballot === 'number' &&
             typeof value.appliedSeq === 'number'
           ) {
-            handler({ epoch: value.epoch, appliedSeq: value.appliedSeq })
+            handler({ ballot: value.ballot, appliedSeq: value.appliedSeq })
           }
         },
         (error) => {

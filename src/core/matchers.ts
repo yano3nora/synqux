@@ -28,7 +28,7 @@ export const isDeliveredSyncedAction = (
         | 'dispatched'
         | 'responsedBy'
         | 'responsed'
-        | 'epoch'
+        | 'ballot'
         | 'seq'
       >
     >
@@ -40,7 +40,7 @@ export const isDeliveredSyncedAction = (
     typeof meta.dispatched === 'number' &&
     typeof meta.responsedBy === 'string' &&
     typeof meta.responsed === 'number' &&
-    typeof meta.epoch === 'number' &&
+    typeof meta.ballot === 'number' &&
     typeof meta.seq === 'number'
   )
 }

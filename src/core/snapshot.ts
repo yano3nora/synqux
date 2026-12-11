@@ -63,11 +63,11 @@ export const parseSnapshotPayload = (
   if (
     !parsed.ordering ||
     typeof parsed.ordering.appliedSeq !== 'number' ||
-    typeof parsed.ordering.epoch !== 'number' ||
+    typeof parsed.ordering.ballot !== 'number' ||
     typeof parsed.ordering.applied !== 'object'
   ) {
     throw new Error(
-      'Broken snapshot payload: ordering (epoch / appliedSeq / applied) is missing',
+      'Broken snapshot payload: ordering (ballot / appliedSeq / applied) is missing',
     )
   }
 

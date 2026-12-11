@@ -173,7 +173,7 @@ describe('devDeterminismCheck', () => {
       dispatched: expect.any(Number),
       responsedBy: expect.any(String),
       responsed: expect.any(Number),
-      epoch: expect.any(Number),
+      ballot: expect.any(Number),
       seq: expect.any(Number),
     })
     expect(consoleError).not.toHaveBeenCalled()
