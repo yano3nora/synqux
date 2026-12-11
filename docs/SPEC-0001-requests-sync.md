@@ -44,6 +44,8 @@ synqux は、consumer が認証・認可した**協調的な非敵対クライ�
         - 再送の待機中や ack 待ち中に降格を観測したら、凍結済みの response を送らずに捨てる。request は、その時点の host が裁定し直す
         - 送信を放棄した裁定をやり直すときは、新しい epoch を取る。理由: 放棄した response は、ack が失われただけで保存済みのことがある。同じ `(epoch, seq)` でやり直すと、CAS が再送とみなして保存済みの裁定を上書きする
         - seq の発行の取り消しは、その seq が現在の発行と同じときだけ行う。理由: 前の任期の respond が遅れて棄却されても、新しい任期の発行を取り消さない
+        - session の終了も任期の終わりである。host は未適用の seq の発行を捨て、次の裁定で新しい epoch を取る。理由: 裁定 fork は session が替わると送信を放棄するので、発行を残すと次の session の裁定が止まる
+        - session の開始では、request の added の重複判定を初期化する。理由: 前の session で受け取った未適用の request を、次の session の購読で受け取り直す
     - → 到着順がバラついても全端末の適用順は host 基準で一致する。封筒に焼かれた seq 自体が「実際に適用された順序」の ground truth (requests export を seq 順に並べれば適用列が復元できる)
 - **reducer の作り方 (validation = result)** — `src/core/results.ts` (`withDefaultResult` / `withErrorResult` / `generateResult`)
     - reducer は logic validation に失敗したら state を変えず `state.result` に error を積む。host は `rootReducer` を試し実行し、`selectSynced(next).result.type` (`error` / `success`) で request の受理・拒否を判定する

@@ -92,6 +92,20 @@ describe('createOrdering (ADR-0002)', () => {
       expect(ordering.beginHosting()).toBe(2)
     })
 
+    it('abandonIssue は未適用の発行を捨て、次の裁定で新しい epoch を取らせる', () => {
+      const ordering = createOrdering()
+      expect(ordering.beginHosting()).toBe(1)
+      ordering.issueSeq()
+
+      ordering.abandonIssue()
+      expect(ordering.hasPendingIssue()).toBe(false)
+      expect(ordering.beginHosting()).toBe(2)
+
+      // 発行が無ければ、epoch は変えない
+      ordering.abandonIssue()
+      expect(ordering.beginHosting()).toBe(2)
+    })
+
     it('retractIssue は、現在の発行と違う seq では取り消さない', () => {
       const ordering = createOrdering()
       // seq 1 を発行した request は、別の host の裁定で適用済みになった

@@ -89,6 +89,13 @@ export type Ordering = {
    */
   renewEpoch(): void
 
+  /**
+   * session の終了時に、未適用の発行を捨てる。次の裁定では新しい epoch を取らせる。
+   * 裁定 fork は、session が替わると送信を放棄し、ordering に触らない。ここで
+   * 捨てないと、発行が次の session に残り、host の裁定が止まる
+   */
+  abandonIssue(): void
+
   /** 「この request を適用した後」の snapshot 用順序状態 (ack await 前に評価固定する) */
   stateWith(seq: number, id: RequestEnvelope['id']): OrderingState
 
@@ -153,6 +160,13 @@ export const createOrdering = (): Ordering => {
           appliedIds.delete(id)
         }
       }
+    }
+  }
+
+  const renewEpoch = (): void => {
+    if (myEpoch !== null) {
+      maxSeenEpoch = Math.max(maxSeenEpoch, myEpoch)
+      myEpoch = null
     }
   }
 
@@ -223,10 +237,12 @@ export const createOrdering = (): Ordering => {
       return myEpoch
     },
 
-    renewEpoch() {
-      if (myEpoch !== null) {
-        maxSeenEpoch = Math.max(maxSeenEpoch, myEpoch)
-        myEpoch = null
+    renewEpoch,
+
+    abandonIssue() {
+      if (myIssuedSeq > appliedSeq) {
+        myIssuedSeq = appliedSeq
+        renewEpoch()
       }
     },
 

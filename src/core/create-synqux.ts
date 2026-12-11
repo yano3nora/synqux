@@ -1097,6 +1097,8 @@ export const createSynqux = <
     }
 
     session = null
+    // 送信中の裁定は、fork が session の違いで放棄する。発行はここで捨てる
+    ordering.abandonIssue()
     const error = new Error('synqux was unsubscribed before dispatch completed')
     for (const pending of subscriptionSession.pendingDispatches.values()) {
       pending.removeAbortListener()
@@ -2278,6 +2280,8 @@ export const createSynqux = <
             emitLog(current, entity.result)
             ordering.markApplied(seq, id)
             deliverySyncState.replayDeliveredIds.delete(id)
+            // dispatch しないので、決定性の照合は走らない。試し実行の控えはここで捨てる
+            deliverySyncState.expectedSyncedByRequest.delete(id)
             waker.notify() // 適用完了: 次の seq を待つ fork を起こす
             resolvePendingDispatch(entity.result)
             if (isReplayDelivery) {
@@ -2986,6 +2990,10 @@ export const createSynqux = <
     const openRequestsSubscription = (): (() => void) =>
       transport.subscribeRequests({}, requestHandlers)
 
+    // 前の session で見た request も、この session の購読で受け取り直す。
+    // entities は session の終了で消えるので、guard を残すと未適用の request を失う。
+    // 購読の開始と同期に added を配送する adapter があるので、購読の前に初期化する
+    ordering.resetAddedGuard()
     let unsubscribeRequests = openRequestsSubscription()
     cleanups.push(() => unsubscribeRequests())
 

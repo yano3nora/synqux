@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHub } from '../testing/memory-hub.js'
 import { selectIsHost } from './selectors.js'
-import { createClient, createHubClient, settle } from './test-fixtures.js'
+import { createClient, settle, subscribeSettled } from './test-fixtures.js'
 import type { RequestEnvelope, SynquxTransport } from './types.js'
 
 const GROUP_ID = 'group-term-boundary'
 
 type Respond = SynquxTransport['respondRequest']
+type Stamp = { id: string; epoch: number; seq: number }
 
 /**
  * host の任期の境界 (降格と再昇格) をまたぐ裁定 fork の挙動。
@@ -23,39 +24,67 @@ describe('host の任期の境界', () => {
   })
 
   /**
-   * b (host) の respondRequest を request ごとに止められる transport。
-   * 止めた呼び出しは hub に届かず、release の時点で CAS の判定を受ける。
-   * 送った response は sent に残す
+   * respondRequest を request ごとに止められる transport。
+   * 止めた呼び出しは hub に届かず、release の時点で CAS の判定を受ける。fail は
+   * hub に届けずに reject する。呼び出しは attempts に、hub へ送った response は
+   * sent に残す
    */
-  const arrange = async () => {
-    const hub = createMemoryHub()
-    const base = hub.createTransport()
+  const gated = (base: SynquxTransport) => {
     const gates = new Map<RequestEnvelope['id'], Promise<void>>()
-    const sent: { id: string; epoch: number; seq: number }[] = []
+    const attempts: Stamp[] = []
+    const sent: Stamp[] = []
     const respondRequest: Respond = async (id, patch, expected) => {
+      const stamp = { id, epoch: patch.epoch, seq: patch.seq }
+      attempts.push(stamp)
       await gates.get(id)
-      sent.push({ id, epoch: patch.epoch, seq: patch.seq })
+      sent.push(stamp)
       return base.respondRequest(id, patch, expected)
     }
     const gate = (id: RequestEnvelope['id']) => {
       let release = (): void => undefined
+      let fail = (): void => undefined
       gates.set(
         id,
-        new Promise<void>((resolve) => {
-          release = resolve
+        new Promise<void>((resolve, reject) => {
+          // 止めるのは、いま待っている呼び出しだけ。次の呼び出しは止めない
+          release = () => {
+            gates.delete(id)
+            resolve()
+          }
+          fail = () => {
+            gates.delete(id)
+            reject(new Error('respond failed (injected)'))
+          }
         }),
       )
-      return { release }
+      return { release, fail }
     }
 
-    const a = createHubClient(hub)
-    const b = createClient({ ...base, respondRequest })
+    return { transport: { ...base, respondRequest }, gate, attempts, sent }
+  }
+
+  /** a と b の 2 端末。b が host になる */
+  const arrange = async () => {
+    const hub = createMemoryHub()
+    const viaB = gated(hub.createTransport())
+    const viaA = gated(hub.createTransport())
+
+    const a = createClient(viaA.transport)
+    const b = createClient(viaB.transport)
     await a.sync.subscribe({ store: a.store, groupId: GROUP_ID })
     await b.sync.subscribe({ store: b.store, groupId: GROUP_ID })
     await settle(10)
     expect(selectIsHost(b.store.getState())).toBe(true)
 
-    return { hub, a, b, gate, sent }
+    return {
+      hub,
+      a,
+      b,
+      gate: viaB.gate,
+      gateA: viaA.gate,
+      attempts: viaB.attempts,
+      sent: viaB.sent,
+    }
   }
 
   it('前の任期の read-back は、新しい任期の seq の発行を取り消さない', async () => {
@@ -150,6 +179,71 @@ describe('host の任期の境界', () => {
     // b は、降格の後に前の任期の裁定を送っていない
     expect(sent).toHaveLength(1)
     expect(hub.inspect.requests(GROUP_ID)[0]?.responsedBy).not.toBe(bId)
+    expect(a.store.getState().game.count).toBe(1)
+    expect(b.store.getState().game.count).toBe(1)
+    consoleError.mockRestore()
+  })
+
+  it('再昇格の後は、前の任期の裁定を再送せず、新しい epoch で裁定し直す', async () => {
+    const { a, b, gate, gateA, attempts } = await arrange()
+    // 注入した respond の失敗は console.error へ出る (想定内)
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    // b の respond は hub に届かない。a の respond も止め、別の host の裁定を挟まない
+    const gateB1 = gate('000000000001')
+    const gateA1 = gateA('000000000001')
+    a.store.dispatch({ type: 'game/increment', payload: 1 })
+    await settle(5)
+    expect(attempts).toHaveLength(1)
+
+    // b は ack を待つ間に降格し、再昇格する。request は未裁定のままである
+    await b.sync.setRole('guest')
+    await settle(10)
+    await b.sync.setRole('player')
+    await settle(10)
+    expect(selectIsHost(b.store.getState())).toBe(true)
+
+    // 前の任期の respond が、いま失敗する。b は host なので、再送の条件は満たす
+    gateB1.fail()
+    await settle(30)
+
+    // 次の送信は、凍結済みの response の再送ではなく、新しい epoch の裁定である
+    expect(attempts).toHaveLength(2)
+    expect(attempts[1]!.epoch).toBeGreaterThan(attempts[0]!.epoch)
+
+    gateA1.release()
+    await settle(30)
+    expect(a.store.getState().game.count).toBe(1)
+    expect(b.store.getState().game.count).toBe(1)
+    consoleError.mockRestore()
+  })
+
+  it('再購読の後は、前の session の裁定を再送せず、新しい epoch で裁定し直す', async () => {
+    const { a, b, gate, gateA, attempts } = await arrange()
+    // 注入した respond の失敗は console.error へ出る (想定内)
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    // b の respond は hub に届かない。a の respond も止め、別の host の裁定を挟まない
+    const gateB1 = gate('000000000001')
+    const gateA1 = gateA('000000000001')
+    a.store.dispatch({ type: 'game/increment', payload: 1 })
+    await settle(5)
+    expect(attempts).toHaveLength(1)
+
+    // b は ack を待つ間に購読をやめる。前の session の respond は、その後に失敗する
+    await b.sync.unsubscribe()
+    await settle(5)
+    gateB1.fail()
+    await subscribeSettled(b, { groupId: GROUP_ID })
+    await settle(30)
+    expect(selectIsHost(b.store.getState())).toBe(true)
+
+    // 前の session の seq の発行は残らず、b は新しい epoch で裁定し直す
+    expect(attempts).toHaveLength(2)
+    expect(attempts[1]!.epoch).toBeGreaterThan(attempts[0]!.epoch)
+
+    gateA1.release()
+    await settle(30)
     expect(a.store.getState().game.count).toBe(1)
     expect(b.store.getState().game.count).toBe(1)
     consoleError.mockRestore()
