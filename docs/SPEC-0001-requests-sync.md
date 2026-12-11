@@ -40,7 +40,7 @@ synqux は、consumer が認証・認可した**協調的な非敵対クライ�
     - → host 不在・migration 中に届いた request も、誰かが host に昇格した時点で処理される。キュー処理のような排他制御を分散環境で実現している
 - **順序保証 (host 採番 seq)** — `src/core/ordering.ts`, `src/core/create-synqux.ts` (`responseListener`)
     - transport のイベント順序も request id (端末時計) も信頼せず、host が裁定時に連番 `(ballot, seq)` を封筒へ焼き込む。全端末は「appliedSeq + 1 の seq を適用する」規則で適用順を線形化する。同一 seq の衝突 (dual-host 窓) は (ballot 降順, responsedBy 辞書順降順) の決定的 tiebreak で全端末が同じ勝者に合意する
-    - **ballot の意味**: ballot は、裁定の試行ごとに進む番号である。host は裁定のたびに「観測した最大 + 1」を取る。host の任期の番号ではないので、host が替わらなくても進む
+    - **ballot の意味**: ballot は、裁定の試行ごとに進む番号である。host は、自分の ballot が観測した最大以下なら「観測した最大 + 1」を取る。自分の裁定が保存されると自分も観測するので、次の裁定で進む。host の任期の番号ではないので、host が替わらなくても進む
         - host の交代は、`responsedBy` の変化で読む
         - 役割は 3 つである。同じ seq の勝者の決定、負けた request の再裁定の判定、snapshot の巻き戻しの防止
         - `docs/` の ADR と TASK は、この番号を旧名の `epoch` で書いている

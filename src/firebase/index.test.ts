@@ -801,7 +801,7 @@ describe('firebaseTransport', () => {
     ).resolves.toBe(true)
   })
 
-  it('loadSnapshot: 新形状の payload だけを返し、旧文字列形状は absent 扱いにする', async () => {
+  it('loadSnapshot: payload を持つ snapshot は返し、旧文字列形状は absent 扱いにする', async () => {
     h.pushKeys.push('conn-1')
     const { transport } = await connect()
 
@@ -813,6 +813,15 @@ describe('firebaseTransport', () => {
       }),
     })
     await expect(transport.loadSnapshot(GROUP_ID)).resolves.toBe('{"v":1}')
+    // fence の形が古い snapshot も返す。core が形式バージョンで拒否する
+    h.getMock.mockResolvedValueOnce({
+      exists: () => true,
+      val: () => ({
+        fence: { epoch: 1, appliedSeq: 1 },
+        payload: '{"v":3}',
+      }),
+    })
+    await expect(transport.loadSnapshot(GROUP_ID)).resolves.toBe('{"v":3}')
     h.getMock.mockResolvedValueOnce({
       exists: () => true,
       val: () => '{"v":0}',

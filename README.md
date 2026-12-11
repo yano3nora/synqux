@@ -9,7 +9,7 @@ synqux adds client-hosted realtime multi-device sync to Redux (Redux Toolkit) ap
 
 **The reducer is the only arbiter.** Validation lives in the reducer: on failure it returns the unchanged state plus an error result (`withErrorResult`). The host trial-runs the reducer against a request and accepts or rejects it based on that result. Because the reducer is the single source of judgment, the same code runs identically on host, client, and standalone (sync disabled) — no branching logic per role.
 
-**One host, one order.** Each sync group has exactly one host, derived deterministically from the connected peer pool (with automatic migration when the host leaves). The host stamps each accepted request with a sequence number `(ballot, seq)`, and every device applies actions strictly in that order. Rejected requests change nothing; only the requester is notified of the result.
+**One host, one order.** Each sync group has exactly one host, derived deterministically from the connected peer pool (with automatic migration when the host leaves). The host stamps each accepted request with a sequence number `seq` and a ballot number, and every device applies actions strictly in `seq` order. The ballot only decides the winner when two hosts stamp the same `seq`. Rejected requests change nothing; only the requester is notified of the result.
 
 **Synced state vs. local state.** Your root state is split in two: exactly **one synced slice** (shared and arbitrated across devices) and any number of **locals slices** (per-device state such as scenes, UI, sound). Locals reducers can observe synced actions and their outcomes, so per-device presentation follows shared state without being part of it.
 
