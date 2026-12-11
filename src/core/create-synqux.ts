@@ -71,6 +71,8 @@ const WAKE_FALLBACK_MS = 1000
 
 /** gap の継続時間を評価する heartbeat 間隔。correctness には使わない */
 const HEALTH_CHECK_INTERVAL_MS = 1000
+/** host の slow 判定が見る ackMs の窓。これより古い値は判定から外す */
+const SLOW_WINDOW_MS = 10_000
 
 /**
  * 初回購読 barrier (ADR-0021 Decision 1) の待機上限。onReady を呼ばない旧 adapter
@@ -184,6 +186,19 @@ type SessionSyncState = {
    * (inspections の帯域予測用、ADR-0030)。session 寿命 — 別 group の値を持ち込まない
    */
   lastSnapshotBytes: number
+
+  /**
+   * この端末が commit した respond の ack 待ち時間 (ackMs) と、ack 到着の単調時計の値。
+   * host の slow 判定用。古い値は health timer が捨てる
+   */
+  ackSamples: { at: number; ackMs: number }[]
+
+  /**
+   * ack を待っている respond の送信開始の単調時計の値。ack が届く前でも slow を
+   * 判定するために持つ。commit / 放棄のどちらでも必ず外す (残すと slow が戻らない)。
+   * 降格を観測したら、すべて捨てる。前の任期の待ちは、host の遅延の合図にならない
+   */
+  pendingResponds: Map<RequestEnvelope['id'], number>
 }
 
 const createSessionSyncState = (): SessionSyncState => ({
@@ -199,6 +214,8 @@ const createSessionSyncState = (): SessionSyncState => ({
   checkpointRunning: false,
   expectedSyncedByRequest: new Map(),
   lastSnapshotBytes: 0,
+  ackSamples: [],
+  pendingResponds: new Map(),
 })
 
 const updatePersistedWatermark = (
@@ -252,6 +269,18 @@ const enqueuePersistedEffect = (
     }, PERSISTED_FIRE_TIMEOUT_MS),
   }
   syncState.pendingPersistedEffects.add(entry)
+}
+
+/** peer の変更が slow だけか (slow 以外の属性がすべて同じ) */
+const isSlowOnlyChange = (before: Peer, after: Peer): boolean => {
+  const { slow: _before, ...restBefore } = before
+  const { slow: _after, ...restAfter } = after
+  const keys = new Set([...Object.keys(restBefore), ...Object.keys(restAfter)])
+  return [...keys].every(
+    (key) =>
+      restBefore[key as keyof typeof restBefore] ===
+      restAfter[key as keyof typeof restAfter],
+  )
 }
 
 /** automation 評価で取得済みの serverNow を request 化へ引き渡す端末内 marker */
@@ -359,6 +388,14 @@ export type CreateSynquxConfig<
    * 値にすること。端末ローカル時刻は通知用であり correctness には使わない
    */
   stallAfterMs?: number
+
+  /**
+   * host の respond の ack 待ち時間 (ackMs) を「遅い」と判定するしきい値 ms。
+   * 既定 1000。host は直近 10 秒の最大値がこの値を超える間、presence の `slow` を
+   * true にする (`selectIsHostSlow` で全端末が読める)。裁定到達の調査記録
+   * (inspections) も、この値を超えた裁定だけを残す
+   */
+  slowThresholdMs?: number
 
   /** readonly 端末などで request 送信自体を抑止する hook。既定は常に許可 */
   canRequest?: (root: TRoot) => boolean
@@ -720,6 +757,10 @@ export const createSynqux = <
   const instanceMode = config.mode ?? 'synced'
   const canRequest = config.canRequest ?? (() => true)
   const stallAfterMs = config.stallAfterMs ?? 30_000
+  const slowThresholdMs = config.slowThresholdMs ?? 1000
+  if (!Number.isFinite(slowThresholdMs) || slowThresholdMs < 0) {
+    throw new Error('slowThresholdMs must be a non-negative finite number')
+  }
   // automations / listeners は差し替え可能 (replaceRules)。閉包内の参照は全て
   // この変数経由。validation は create 時と差し替え時で同じ関数を通す
   const validateAutomations = (
@@ -1645,6 +1686,9 @@ export const createSynqux = <
   const resetHostRefreshIfDemoted = (root: TRoot): void => {
     if (session !== null && !isSelfHost(root)) {
       session.syncState.hostWatermarkRefreshed = false
+      // 前の任期の ack 待ちは、host の遅延の合図にならない。health timer の判定の
+      // 合間に再昇格しても、古い待ちを残さない
+      session.syncState.pendingResponds.clear()
     }
   }
 
@@ -1840,6 +1884,12 @@ export const createSynqux = <
 
           let abandonedDelivery = false
           let adoptedStored = false
+          // ack 待ち時間 (ackMs) の起点。再送を跨いで最初の送信から測る
+          const respondStartedAt = performance.now()
+          adjudicationSession?.syncState.pendingResponds.set(
+            id,
+            respondStartedAt,
+          )
           while (true) {
             try {
               const outcome = await transport.respondRequest(
@@ -1894,9 +1944,24 @@ export const createSynqux = <
             }
           }
 
+          // false = 降格の観測で計測から外した respond。遅れて届いた ack を、
+          // slow 判定の値に戻さない
+          const measured =
+            adjudicationSession?.syncState.pendingResponds.delete(id) ?? false
+
           if (abandonedDelivery || adoptedStored) {
             // fork は終了せず、外側の既存分岐で host / entity / 適用を再評価する
             continue
+          }
+
+          // 自分の裁定が commit した respond だけを slow 判定の値にする
+          const ackedAt = performance.now()
+          const ackMs = ackedAt - respondStartedAt
+          if (measured) {
+            adjudicationSession?.syncState.ackSamples.push({
+              at: ackedAt,
+              ackMs,
+            })
           }
 
           // ack = CAS が commit した耐久化済みの確定。server 経由の changed 到着を
@@ -1918,11 +1983,11 @@ export const createSynqux = <
             })
           }
 
-          // 調査記録 (契約 19、ADR-0030): commit 済みの裁定だけを残す。snapshot の
-          // 保存より先に socket へ積むので、`responsed` は直前 snapshot の後ろに
-          // 並んだ到着時刻 = respond が受けた待ちの近似になる。失敗は握りつぶす
+          // 調査記録 (契約 19): commit 済みで、ack 待ちがしきい値を超えた裁定だけを
+          // 残す。正常な裁定を残すと、遅い裁定が大量の記録に埋もれる。失敗は握りつぶす
           if (
             inspectionsEnabled &&
+            ackMs > slowThresholdMs &&
             transport.inspectResponse &&
             adjudicationSession !== null &&
             session === adjudicationSession // respond 待機中の再接続で別 group へ書かない
@@ -1934,6 +1999,7 @@ export const createSynqux = <
                 epoch,
                 seq,
                 snapshotBytes: adjudicationSession.syncState.lastSnapshotBytes,
+                ackMs,
               })
               .catch(console.error)
           }
@@ -2039,7 +2105,15 @@ export const createSynqux = <
   // 唯一の評価機会になる (ADR-0021 Decision 4 の Codex レビュー指摘)
   requestListener.startListening({
     actionCreator: synquxActions.peerUpserted,
-    effect: (_action, listener) => {
+    effect: (action, listener) => {
+      // slow だけの変更は host の導出にも snapshot にも関係しない。ここで checkpoint を
+      // 再評価すると、上りが詰まっている host が snapshot の保存を 1 回増やす
+      const before = (listener.getOriginalState() as TRoot).synqux.connections
+        .entities[action.payload.id]
+      if (before && isSlowOnlyChange(before, action.payload)) {
+        return
+      }
+
       waker.notify()
       resetHostRefreshIfDemoted(listener.getState() as TRoot)
       maybeCheckpoint(listener.getState() as TRoot)
@@ -3002,6 +3076,54 @@ export const createSynqux = <
       }
     }
 
+    // host の respond の遅延を presence の slow で全端末へ知らせる。host かどうかで
+    // 分けない: 非 host は値を持たないので false になり、host でなくなった端末も
+    // 窓が空になった時点で自分で false へ戻す
+    // null = presence 上の値が不明 (書き込みの失敗後)。次の tick で必ず書き直す
+    let reportedSlow: boolean | null = false
+    let slowUpdateInFlight = false
+    const evaluateSlow = (): void => {
+      // 単調時計で測る。端末時計の変更で、遅延の誤検知や見逃しを起こさない
+      const now = performance.now()
+      const { ackSamples, pendingResponds } = syncState
+      while (ackSamples[0] && now - ackSamples[0].at > SLOW_WINDOW_MS) {
+        ackSamples.shift()
+      }
+
+      let maxAckMs = 0
+      for (const sample of ackSamples) {
+        maxAckMs = Math.max(maxAckMs, sample.ackMs)
+      }
+      // host でない端末は ack 待ちを持たない (降格の観測で捨てる)。peer の変更を
+      // 経ない降格の取りこぼしを、ここでも拾う
+      if (!isSelfHost(store.getState() as TRoot)) {
+        pendingResponds.clear()
+      }
+      for (const startedAt of pendingResponds.values()) {
+        maxAckMs = Math.max(maxAckMs, now - startedAt)
+      }
+
+      const slow = maxAckMs > slowThresholdMs
+      // 書き込み中は次を出さない (結果は次の tick で再評価する)
+      if (slow === reportedSlow || slowUpdateInFlight || torndown) {
+        return
+      }
+
+      slowUpdateInFlight = true
+      void (async () => {
+        try {
+          await transport.updateSelf({ slow })
+          reportedSlow = slow
+        } catch (error) {
+          // 失敗した書き込みが presence に届いたかは分からない
+          reportedSlow = null
+          console.error(error)
+        } finally {
+          slowUpdateInFlight = false
+        }
+      })()
+    }
+
     /**
      * envelope の在否ではなく ordering の進行だけを見る。dual-host の敗者を先に
      * 適用した stall では、再裁定 envelope が entities に残ったままになるため。
@@ -3009,6 +3131,9 @@ export const createSynqux = <
      * 引き続き host 採番 seq だけで決まるため端末時計で十分。
      */
     const healthTimer = setInterval(() => {
+      // gap の判定は途中で return するので、slow の判定を先に行う
+      evaluateSlow()
+
       const applied = ordering.appliedSeq()
 
       // transport 購読の打ち切りは gap の有無と無関係に回復不能 (ADR-0012)。

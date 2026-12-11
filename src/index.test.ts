@@ -40,6 +40,7 @@ describe('package smoke test', () => {
         'keepAcrossHmr',
         'localStorageSnapshotStore',
         'selectIsHost',
+        'selectIsHostSlow',
         'selectIsLive',
         'selectIsSyncStalled',
         'selectIsSyncUnrecoverable',

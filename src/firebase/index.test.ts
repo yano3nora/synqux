@@ -223,6 +223,7 @@ describe('firebaseTransport', () => {
       connected: 123_456,
       role: 'player',
       label: null,
+      slow: null,
       // 再登録の瞬間は生存確実なので lastSeenAt はサーバ採番で焼き直す (ADR-0016)
       lastSeenAt: { '.sv': 'timestamp' },
     })
@@ -245,6 +246,31 @@ describe('firebaseTransport', () => {
       { role: 'guest' },
     )
     expect(h.setMock.mock.calls[1]?.[1]).toMatchObject({ role: 'guest' })
+  })
+
+  it('updateSelf は patch にある属性だけを書き、切断復帰では slow も引き継ぐ (契約 9)', async () => {
+    h.pushKeys.push('conn-1')
+    const { transport } = await connect()
+    const watcher = h.connectedSubscriptions.at(-1)!
+    const self = expect.objectContaining({
+      path: `connections/${GROUP_ID}/conn-1`,
+    })
+
+    await transport.updateSelf({ role: 'guest' })
+    await transport.updateSelf({ slow: true })
+    expect(h.updateMock).toHaveBeenLastCalledWith(self, { slow: true })
+
+    watcher.callback({ val: () => false })
+    watcher.callback({ val: () => true })
+    await vi.waitFor(() => expect(h.setMock).toHaveBeenCalledTimes(2))
+    expect(h.setMock.mock.calls[1]?.[1]).toMatchObject({
+      role: 'guest',
+      slow: true,
+    })
+
+    // false は key を消す
+    await transport.updateSelf({ slow: false })
+    expect(h.updateMock).toHaveBeenLastCalledWith(self, { slow: null })
   })
 
   it('connect: watcher の初回 true では presence を二重登録しない', async () => {
@@ -638,9 +664,9 @@ describe('firebaseTransport', () => {
     )
   })
 
-  it('pruneRequests: archive off (既定) で seq なしを除外し、閾値未満だけを削除する', async () => {
+  it('pruneRequests: archive off で seq なしを除外し、閾値未満だけを削除する', async () => {
     h.pushKeys.push('conn-1')
-    const { transport } = await connect()
+    const { transport } = await connect({ archivePrunedRequests: false })
     h.getMock.mockResolvedValueOnce({
       exists: () => true,
       val: () => null,
@@ -667,9 +693,9 @@ describe('firebaseTransport', () => {
     )
   })
 
-  it('pruneRequests: archive on で requests から logs へ root-level update 1 回で退避する', async () => {
+  it('pruneRequests: 既定で requests から logs/{groupId}/requests へ root-level update 1 回で退避する', async () => {
     h.pushKeys.push('conn-1')
-    const { transport } = await connect({ archivePrunedRequests: true })
+    const { transport } = await connect()
     const oldEnvelope = { seq: 4, action: { type: 'game/old' } }
     h.getMock.mockResolvedValueOnce({
       exists: () => true,
@@ -691,7 +717,7 @@ describe('firebaseTransport', () => {
       expect.objectContaining({ path: undefined }),
       {
         [`requests/${GROUP_ID}/old`]: null,
-        [`logs/${GROUP_ID}/old`]: oldEnvelope,
+        [`logs/${GROUP_ID}/requests/old`]: oldEnvelope,
       },
     )
   })
@@ -960,9 +986,10 @@ describe('firebaseTransport', () => {
     )
   })
 
-  it('inspectResponse: inspections/{groupId}/{id} へ record とサーバ採番の responsed を set する (契約 19)', async () => {
+  it('inspectResponse: logs/{groupId}/inspections/{id} へ record とサーバ採番の responsed を set する (契約 19)', async () => {
     h.pushKeys.push('conn-1')
     const { transport, selfId } = await connect()
+    h.setMock.mockClear() // connect の presence 登録を除く
 
     await transport.inspectResponse!('req-1', {
       requested: 1_000,
@@ -970,19 +997,22 @@ describe('firebaseTransport', () => {
       epoch: 1,
       seq: 2,
       snapshotBytes: 345,
+      ackMs: 1_500,
     })
 
-    const [target, value] = h.setMock.mock.calls.at(-1) as unknown as [
+    expect(h.setMock).toHaveBeenCalledTimes(1)
+    const [target, value] = h.setMock.mock.calls[0] as unknown as [
       { path: string },
       Record<string, unknown>,
     ]
-    expect(target.path).toBe(`inspections/${GROUP_ID}/req-1`)
+    expect(target.path).toBe(`logs/${GROUP_ID}/inspections/req-1`)
     expect(value).toEqual({
       requested: 1_000,
       responsedBy: selfId,
       epoch: 1,
       seq: 2,
       snapshotBytes: 345,
+      ackMs: 1_500,
       responsed: { '.sv': 'timestamp' },
     })
     // request node (requests/) へは書かない (購読中 node への二重 changed を避ける)

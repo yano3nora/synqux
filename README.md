@@ -433,11 +433,12 @@ const unsubscribe = cursors.subscribe({
 
 ### Throttle snapshot writes and read the inspections (`snapshot` / `inspections`)
 
-**Concept.** The host persists the whole synced state as a snapshot after every adjudication. Snapshots and responses share one WebSocket (FIFO): when the snapshot is large and adjudications are frequent, the host's upstream fills with snapshot bytes and every response queues behind them, so **non-host devices see multi-second delays while the host feels instant** (ADR-0030). Two knobs: `inspections` (default on) records how long each adjudication took to reach the server, so you can see the problem coming; `snapshot.throttleMs` (default off) coalesces snapshot writes once you need it.
+**Concept.** The host persists the whole synced state as a snapshot after every adjudication. Snapshots and responses share one WebSocket (FIFO): when the snapshot is large and adjudications are frequent, the host's upstream fills with snapshot bytes and every response queues behind them, so **every device, the host included, sees multi-second delays** (the host applies its own adjudication only after the response is acked). The host measures that ack wait as `ackMs` and, while it exceeds `slowThresholdMs` (default 1000), flags itself `slow` on presence — read it on any device with `selectIsHostSlow` and tell players what to do (e.g. move the host to a device with a better connection). Two knobs: `inspections` (default on) records the slow adjudications; `snapshot.throttleMs` (default off) coalesces snapshot writes once you need it.
 
 ```ts
 createSynqux({
   // ...
+  slowThresholdMs: 1000, // default. ack wait above this marks the host slow and records the adjudication
   inspections: true, // default. `false` omits the record (transports without inspectResponse skip silently)
   snapshot: {
     throttleMs: 5_000, // default 0 = persist on every adjudication. Leading + trailing inside the window
@@ -448,7 +449,8 @@ createSynqux({
 
 **Behavior.**
 
-- Each inspection is `{ requested, responsed, responsedBy, epoch, seq, snapshotBytes }` where `responsed` is server-stamped on arrival (firebase: `inspections/{groupId}/{requestId}`). `responsed - requested` is the request-to-adjudication latency **including the host's upstream queue**; `snapshotBytes` × adjudication rate tells you how close you are to the host's upstream bandwidth before anyone complains. Reading procedure and thresholds: SPEC-0001 "Trouble Shooting".
+- Once a second the host takes the largest `ackMs` of the last 10 seconds (in-flight responses included) and writes `slow` to presence when the verdict flips; `selectIsHostSlow` just reads the current host's flag. So the host decides "slow" at the first check after the wait exceeds the threshold, and "not slow" about 10 seconds after the last slow ack — presence delivery comes on top of both, and since the flag travels through the host's own upstream it arrives as late as the delay itself. Wording and UI are the consumer's choice.
+- Only adjudications whose `ackMs` exceeded `slowThresholdMs` are recorded. Each inspection is `{ requested, responsed, responsedBy, epoch, seq, snapshotBytes, ackMs }` where `responsed` is server-stamped on arrival (firebase: `logs/{groupId}/inspections/{requestId}`). `ackMs` is the host's wait from first send to commit ack; `snapshotBytes` × adjudication rate tells you whether the host's upstream bandwidth is the cause. Reading procedure: SPEC-0001 "Trouble Shooting".
 - Inspections are never pruned (a record is ~100 bytes); deleting them when a group is discarded is the consumer's data lifecycle, like `connections/`.
 - Throttling keeps the first write immediate and persists only the latest state at the end of each window; `flushOn` actions persist immediately; `unsubscribe` starts a pending write before disconnecting (it does not wait for the ack). Restore replays the responded requests after the snapshot, so a staler snapshot only means more replay. The cost: `fire: 'persisted'` listeners fire up to `throttleMs` later (hence the limit below half the 30s drop timeout), and the dual-host window widens by the same amount. Keep it off until inspections show a reason.
 
@@ -502,8 +504,10 @@ if (import.meta.hot) {
 
 - In your RTDB rules, set `".indexOn": ["seq"]` on `requests/$groupId` for the retention query.
 - Design read/write authorization from Authentication and room membership yourself. Anonymous auth alone does not prevent access to other rooms or data tampering.
-- To keep full replay data after pruning, `firebaseTransport(db, { archivePrunedRequests: true })` moves pruned requests to `logs/`. `logs/` grows unbounded — the consumer owns its size and its deletion when a group is discarded.
-- `inspections/{groupId}` (adjudication latency records, ADR-0030) is written by default and never pruned. Export it when players report lag; delete it with the group.
+- Allow writes to `logs/$groupId` in your RTDB rules. The adapter keeps its investigation records there (ADR-0033). If the write is denied, no record is kept. Pruning also fails silently and `requests/` keeps growing, unless `archivePrunedRequests` is `false`.
+    - `logs/{groupId}/requests` holds pruned requests. Join it with `requests/{groupId}` by `seq` to replay the full history. Pass `firebaseTransport(db, { archivePrunedRequests: false })` to delete pruned requests instead.
+    - `logs/{groupId}/inspections` holds records of slow adjudications (`ackMs` above `slowThresholdMs`). Export it when players report lag.
+- `logs/{groupId}` is never pruned and grows unbounded. The consumer owns its size and deletes it when a group is discarded.
 
 ### Typed `useSelector` / `useDispatch`
 
@@ -676,6 +680,7 @@ Selectors (static functions, no instance needed, usable without React):
 | export | description |
 | --- | --- |
 | `selectIsHost(root)` | Whether this device is the host |
+| `selectIsHostSlow(root)` | Whether the host's responses are delayed (host upstream congestion; for "switch the host" prompts) |
 | `selectPeers(root)` / `selectSelfId(root)` | Connected peers / this device's id |
 | `selectSelf(root)` / `selectSelfRole(root)` | This device's Peer / normalized role |
 | `selectSyncPhase(root)` / `selectIsLive(root)` | Distinguish initial restore from live streaming / live check |
@@ -730,7 +735,7 @@ This is the only export — reading is done by passing the core selectors (`sele
 
 | export | description |
 | --- | --- |
-| `firebaseTransport(db, options?)` | Firebase RTDB adapter. `options.archivePrunedRequests` moves pruned requests to `logs/` |
+| `firebaseTransport(db, options?)` | Firebase RTDB adapter. Pruned requests move to `logs/{groupId}/requests` by default; `options.archivePrunedRequests: false` deletes them |
 
 ## Development
 - node 20+ (development pins node 24 via mise)

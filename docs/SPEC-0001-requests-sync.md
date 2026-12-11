@@ -48,8 +48,21 @@ synqux は、consumer が認証・認可した**協調的な非敵対クライ�
     - → 成否判定器は reducer ただ一つ。host / client / 同期なし (standalone) でロジックが分岐せず、reducer さえ堅牢なら同期しても壊れない
 - **snapshot と restore** — `src/core/snapshot.ts`, `src/core/create-synqux.ts` (`subscribe` / `persistSnapshot`)
     - host は request を 1 件処理するたびに synced state 全体を canonical JSON の封筒で永続化する (封筒には順序状態 = epoch / appliedSeq / 直近適用窓も載る)。ack 後、適用窓の外 (`seq < appliedSeq - 200`) を fire-and-forget で prune する (ADR-0005)。復帰端末は snapshot を復元してから残存 requests を全量購読し、適用済み分は seq で破棄して追いつく
-    - **保存の間引き** (ADR-0030): `createSynqux({ snapshot: { throttleMs, flushOn } })` で保存を window 内 1 回へ間引ける (既定は間引かない)。snapshot と respond は同じ socket を FIFO で流れるため、snapshot が大きく裁定が頻繁な group では host の上りに snapshot が積み上がり、respond が後ろに並んで非 host 端末の反映が遅れる。間引きは「保存 + 後処理 (watermark / prune)」を 1 run として leading + trailing で行い、後処理は commit した run の orderingState でのみ走る。unsubscribe は保留分を flush してから切断する。有効化の判断は inspections (下記) で行う
-    - **裁定到達の調査記録 (inspections)** (契約 19、ADR-0030): host は respond の commit 後に `transport.inspectResponse` で `{ requested, responsedBy, epoch, seq, snapshotBytes }` を残し、adapter が `responsed` をサーバ採番で付ける。`responsed - requested` が「request 登録から裁定のサーバ到着まで」で host の上りの待ちを含む。既定 on、`inspections: false` で omit。correctness には使わない
+    - **保存の間引き** (ADR-0030): `createSynqux({ snapshot: { throttleMs, flushOn } })` で保存を window 内 1 回へ間引ける (既定は間引かない)。snapshot と respond は同じ socket を FIFO で流れるため、snapshot が大きく裁定が頻繁な group では host の上りに snapshot が積み上がり、respond が後ろに並んで全端末の反映が遅れる。間引きは「保存 + 後処理 (watermark / prune)」を 1 run として leading + trailing で行い、後処理は commit した run の orderingState でのみ走る。unsubscribe は保留分を flush してから切断する。有効化の判断は inspections (下記) で行う
+    - **host の遅延の通知**: host は respond の ack 待ち時間を `ackMs` として測る。区間は、respond の最初の送信から commit の ack までである
+        - host は health timer で、直近 10 秒の `ackMs` の最大値を 1 秒ごとに見る。ack を待っている respond の経過時間も含める
+        - `ackMs` と 10 秒の窓は、単調時計で測る。端末時計の変更の影響を受けない
+        - 最大値が `slowThresholdMs` を超えたら、host は presence の `slow` を true にする。既定は 1000ms である。書くのは切り替わったときだけである
+        - 全端末は `selectIsHostSlow` で、現在の host の `slow` を読む。警告の文言と表示は consumer が作る
+        - 判定は host かどうかで分けない。host でなくなった端末も、自分で `slow` を false へ戻す
+        - false へ戻るのは、最後の遅い ack から約 10 秒後の判定である。presence の配送の時間が、その後に加わる
+        - 降格を観測した端末は、ack を待っている respond をすべて計測から外す。遅れて届いた ack は、判定の値に戻さない
+        - `slow` の書き込みも host の上りを通る。警告は遅延と同じだけ遅れて届く
+        - `slow` だけの peer の変更では、host は checkpoint を再評価しない。理由: 上りが詰まっている host が、snapshot の保存を増やす
+    - **裁定到達の調査記録 (inspections)**: host は、`ackMs` が `slowThresholdMs` を超えた裁定だけを `transport.inspectResponse` で残す。契約 19 である
+        - 記録は `{ requested, responsedBy, epoch, seq, snapshotBytes, ackMs }` で、adapter が `responsed` をサーバ採番で付ける
+        - 正常な裁定は残さない。理由: 遅い裁定が大量の記録に埋もれる
+        - 既定は on で、`inspections: false` で omit する。correctness には使わない
     - snapshot 保存は `(epoch, appliedSeq)` の辞書順 fence で原子的に条件書き込みし、旧 host の遅延書き込みを棄却して保存地点の単調性を保証する (ADR-0011)
     - restore は ordering の適用窓・適用済み id 集合を snapshot の内容で完全置換し、残存する未適用の裁定済み envelope を再評価する
     - subscribe 初期化は transactional に行う。途中失敗時は開始済みの presence・購読・Redux session を逆順に cleanup して元の error を rethrow し、同じ instance で再 subscribe できる状態へ戻す。並行初期化は最初の await 前に拒否する
@@ -179,7 +192,7 @@ NOTE: `markApplied` を dispatch **前**へ前倒しする案は不可 (dispatch
 
 requests / game state の export があれば、端末ログなしで大半を確定できる。
 
-**retention 導入後に requests export だけで遡れるのは「snapshot + 直近適用窓」まで**。既定の物理削除で運用する場合、全履歴が必要な事故調査では発生直後に export を取得すること。Firebase adapter の `archivePrunedRequests` を有効にした場合は、`logs/{groupId}` と `requests/{groupId}` の export を seq 順に結合すれば、prune 後も全量 replay 調査ができる。
+**retention 導入後に requests export だけで遡れるのは「snapshot + 直近適用窓」まで**。Firebase adapter は既定で prune 対象の封筒を `logs/{groupId}/requests` へ退避する (ADR-0033)。`logs/{groupId}/requests` と `requests/{groupId}` の export を seq 順に結合すれば、prune 後も全量 replay 調査ができる。`archivePrunedRequests: false` で物理削除にした場合は、発生直後に export を取得すること。0.22 以前から続く group は、退避を有効にしていた期間の封筒が `logs/{groupId}/{requestId}` にあるので、それも結合する。
 
 1. **requests export と state export を取る** (`requests/{gameId}` と `games/{gameId}`。state は JSON 文字列として格納されている点に注意)
 2. **まず requestedBy / responsedBy を見る**: 誰が操作し、誰が host だったか。複数プレイヤー交錯説・host migration の有無はここで数分で判定できる。`requested` と `responsed` (いずれも serverNow 基準、ADR-0008) の差で「依頼から裁定までの遅延」も export だけで確認できる。ただしこの `responsed` は host 側の裁定時刻で、**socket の待ちを含まない**。反映遅延の調査は次の inspections を使う
@@ -189,22 +202,31 @@ requests / game state の export があれば、端末ログなしで大半を�
 
 ### 反映遅延の調査: inspections の読み方 (ADR-0030)
 
-「全員の反映が数秒遅れる」「リロードした人だけ軽くなる」は host の上り帯域の症状 (リロードした端末は最新接続として host になり、local write の即時反映で遅れを感じなくなる)。`inspections/{groupId}` の export で確定する。
+「全員の反映が数秒遅れる」は host の上り帯域の症状である。画面では `selectIsHostSlow` が true になる。`logs/{groupId}/inspections` の export で確定する。
 
-1. `inspections/{groupId}` を export する (firebase console。prune されないので事故後でも残る)
-2. `responsed - requested` の p50 / p95 / max を出す。`responsed` はサーバ採番で、直前 snapshot の後ろに積まれた裁定の到着時刻 = host の上りの待ちを含む
+- host 自身の反映も、非 host と同じだけ遅れる。理由: host は respond の ack を受けてから裁定を適用する
+- リロードした端末は最新接続として host になる。その端末だけが軽くなることはない
+- 移植元は host が local write を即時に反映したので、「リロードした人だけ軽くなる」が起きた。synqux では起きない
+
+出典: ADR-0029 Amendment
+
+1. `logs/{groupId}/inspections` を export する。firebase console から行う。prune されないので、事故の後でも残っている
+2. 記録の件数と `ackMs` を見る。`ackMs` を持つ記録があること自体が、`slowThresholdMs` を超えた裁定があった証拠である。`ackMs` が無い記録は、v0.22 以前が全ての裁定を残したものである。集計から外す
 
 ```sh
 python3 -c "
 import json
 d = json.load(open('inspections.json'))
-l = sorted(v['responsed'] - v['requested'] for v in d.values())
-print(len(l), 'p50', l[len(l) // 2], 'p95', l[int(len(l) * 0.95)], 'max', l[-1])
+r = [v for v in d.values() if 'ackMs' in v]
+l = sorted(v['ackMs'] for v in r)
+s = sorted(v['seq'] for v in r)
+print('slow', len(l), *(['p50', l[len(l) // 2], 'max', l[-1], 'seq', s[0], '-', s[-1]] if l else []))
 "
 ```
 
-3. **判定の目安**: p95 が 1000ms を越えていれば遅延が増えている。この値には直列裁定ゲートの待ちと時刻補正の誤差も含むため、`snapshotBytes` × 裁定レート (requests export の `requested` の分布) を並べて上り帯域が原因かを切り分ける。移植元 consumer は 160KB × 0.6 件/s ≈ 0.8Mbps で詰まった。**0.3Mbps 級なら `snapshot.throttleMs` の有効化を検討する** (ADR-0030 Decision 2 の代償を consumer が受け入れられる場合)
-4. 時間帯別に見るなら `requested` で分ける。host 交代の集中 (responsedBy の切り替わり) は「参加者がリロードで逃げた」痕跡
+3. **全体に対する割合**: 正常な裁定は記録に残らない。全体の件数は、記録の `seq` の幅から概算する
+4. **原因の切り分け**: `snapshotBytes` × 裁定レートを見る。裁定レートは requests export の `requested` の分布から出す。移植元 consumer は 160KB × 0.6 件/s ≈ 0.8Mbps で詰まった。**0.3Mbps 級なら `snapshot.throttleMs` の有効化を検討する**。代償は ADR-0030 Decision 2 にある
+5. 時間帯別に見るなら `requested` で分ける。`responsedBy` の切り替わりの集中は、host の交代の痕跡である
 
 ### 事例: reset reload 無限ループ (2026-08 消費 repo、ADR-0021)
 

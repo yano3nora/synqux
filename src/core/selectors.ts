@@ -29,6 +29,22 @@ export const selectIsHost = (root: WithSynqux): boolean => {
 }
 
 /**
+ * host の respond が遅れているか。host の上りの詰まりで、全端末の反映が遅れて
+ * いる合図になる。host が自分で測り presence で知らせた値で、全端末で同じ結果を返す。
+ * 「host を回線の強い端末へ替える」等の案内の表示に使う。standalone は常に false
+ */
+export const selectIsHostSlow = (root: WithSynqux): boolean => {
+  const { mode, connections } = root.synqux
+
+  if (mode === 'standalone') {
+    return false
+  }
+
+  const hostId = deriveHostId(Object.values(connections.entities))
+  return hostId !== undefined && connections.entities[hostId]?.slow === true
+}
+
+/**
  * 同じ entities (state 世代) に対して同一の配列参照を返すための memo。
  * useSelector へ直接渡す canonical 用法 (ADR-0023) で、毎回新配列だと無関係な
  * dispatch でも再描画 + react-redux の安定性警告になるため、参照安定を selector

@@ -25,6 +25,7 @@ npm run demo
 5. A tab with `?role=dedicated` always stays the host.
 6. A tab with `?role=guest` never becomes the host (but can send requests).
 7. Click the guest/player role buttons to call `setRole`. The self ID stays the same while the host role moves or another tab takes over.
+8. Open every tab with `?slowMs=0` and click +1. Every adjudication now counts as slow: `host slow?` turns to SLOW in all tabs, `connections/{group}/{hostId}/slow` becomes `true`, and `logs/{group}/inspections` gets a record with `ackMs`. Stop clicking and the flag clears after about 10 seconds. Without the parameter (default 1000ms) nothing is flagged or recorded on a local emulator.
 
 ## Stress mode
 
@@ -37,7 +38,7 @@ hash to check the ordering guarantee and exactly-once application of concurrent 
    the same URL with `?storm=200` to start automatically.
 4. After the storms finish, wait until all requests settle.
 
-Pruned requests beyond the 200-request limit are archived under `logs/{groupId}` and can be checked in the emulator UI.
+Pruned requests beyond the 200-request limit are archived under `logs/{groupId}/requests` and can be checked in the emulator UI.
 
 The test passes when **the ledger count and hash match exactly in every tab**. Any
 difference means there is a bug in ordering or exactly-once application.

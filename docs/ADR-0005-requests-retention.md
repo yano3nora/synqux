@@ -32,6 +32,6 @@ requests は削除経路がなく、復帰時の全量購読コスト・帯域�
 
 ## 2026-07-18 追記: 調査ログ退避 option
 
-Firebase adapter に `archivePrunedRequests` option を追加する。有効時は prune 対象の封筒を物理削除せず、root-level multi-path update 1 回で `requests/{groupId}/{requestId}` から `logs/{groupId}/{requestId}` へ退避する。これにより、実適用順の ground truth である seq 付き封筒を prune 後も保全し、全量 replay 調査を可能にする。
+Firebase adapter に `archivePrunedRequests` option を追加する。有効時は prune 対象の封筒を物理削除せず、root-level multi-path update 1 回で `requests/{groupId}/{requestId}` から `logs/{groupId}/requests/{requestId}` へ退避する。既定は有効である。既定値と退避先の配置は ADR-0033 で決めた。これにより、実適用順の ground truth である seq 付き封筒を prune 後も保全し、全量 replay 調査を可能にする。
 
-退避先は storage の関心事であり、core の retention 契約は requests から取り除くことまでのため、core option ではなく adapter option とする。`logs/` は購読・restore ・公開 API のいずれにも載せず、export ベースの調査にだけ使う。監査ログとして無限成長する容量と、ゲーム破棄時の `logs/{groupId}` 削除は consumer のデータライフサイクル運用に委ねる。
+退避先は storage の関心事であり、core の retention 契約は requests から取り除くことまでのため、core option ではなく adapter option とする。`logs/` は購読・restore ・公開 API のいずれにも載せず、export ベースの調査にだけ使う。監査ログとして無限成長する容量と、group 破棄時の `logs/{groupId}` 削除は consumer のデータライフサイクル運用に委ねる。
