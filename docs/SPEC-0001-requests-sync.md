@@ -44,6 +44,7 @@ synqux は、consumer が認証・認可した**協調的な非敵対クライ�
         - host は、任期の最初の裁定か checkpoint で「観測済みの最大 epoch + 1」を自分の epoch にする
         - 同じ任期の間、host は自分の裁定を観測しても epoch を進めない
         - 降格を観測した端末は、任期を終える。再昇格したら、前の任期より大きい epoch になる
+        - 購読の終了でも、任期を終える。同じ instance の再購読は、新しい任期になる
         - 他の host が同じ epoch で裁定した封筒を観測したら、次の裁定で跨ぐ。dual-host 窓の衝突である
         - 保存済み snapshot の fence の epoch も、採番で跨ぐ。理由: 他の host が checkpoint だけで進めた世代は、封筒に現れない
         - fence の epoch は採番にだけ使う。適用済みの状態の epoch には混ぜない。理由: 未復元の状態が新しい世代を名乗ると、checkpoint が正史を上書きできる
@@ -58,6 +59,7 @@ synqux は、consumer が認証・認可した**協調的な非敵対クライ�
     - **保存の間引き** (ADR-0030): `createSynqux({ snapshot: { throttleMs, flushOn } })` で保存を window 内 1 回へ間引ける (既定は間引かない)。snapshot と respond は同じ socket を FIFO で流れるため、snapshot が大きく裁定が頻繁な group では host の上りに snapshot が積み上がり、respond が後ろに並んで全端末の反映が遅れる。間引きは「保存 + 後処理 (watermark / prune)」を 1 run として leading + trailing で行い、後処理は commit した run の orderingState でのみ走る。unsubscribe は保留分を flush してから切断する。有効化の判断は inspections (下記) で行う
     - **host の遅延の通知**: host は respond の ack 待ち時間を `ackMs` として測る。区間は、respond の最初の送信から commit の ack までである
         - host は health timer で、直近 10 秒の `ackMs` の最大値を 1 秒ごとに見る。ack を待っている respond の経過時間も含める
+        - `ackMs` と 10 秒の窓は、単調時計で測る。端末時計の変更の影響を受けない
         - 最大値が `slowThresholdMs` を超えたら、host は presence の `slow` を true にする。既定は 1000ms である。書くのは切り替わったときだけである
         - 全端末は `selectIsHostSlow` で、現在の host の `slow` を読む。警告の文言と表示は consumer が作る
         - 判定は host かどうかで分けない。host でなくなった端末も、自分で `slow` を false へ戻す

@@ -127,6 +127,24 @@ describe('host migration 境界', () => {
     })
   })
 
+  it('同じ instance の再購読は、前の購読の epoch を使い回さない', async () => {
+    const hub = createMemoryHub()
+    const a = createHubClient(hub)
+    await a.sync.subscribe({ store: a.store, groupId: GROUP_ID })
+    await settle()
+    a.store.dispatch({ type: 'game/increment', payload: 1 })
+    await settle(5)
+
+    await a.sync.unsubscribe()
+    await subscribeSettled(a, { groupId: GROUP_ID })
+    await settle()
+    a.store.dispatch({ type: 'game/increment', payload: 1 })
+    await settle(5)
+
+    expect(hub.inspect.requests(GROUP_ID).map((r) => r.epoch)).toEqual([1, 2])
+    expect(a.store.getState().game.count).toBe(2)
+  })
+
   it('host が未応答 request を残して切断しても、次点の端末が昇格して引き継ぎ処理する', async () => {
     const hub = createMemoryHub()
     const a = createHubClient(hub)

@@ -180,6 +180,25 @@ describe('host slow', () => {
     expect(peerSlow(hub, a)).toBe(false)
   })
 
+  it('判定の合間に降格と再昇格が起きても、前の任期の ack 待ちを残さない', async () => {
+    const hub = createMemoryHub()
+    const { a, b } = await arrange(hub)
+    // ack は最後まで返さない。裁定の書き込みと配送は行われ、a も適用する
+    hub.faults.holdAck('000000000001')
+    b.store.dispatch({ type: 'game/increment', payload: 1 })
+    await vi.advanceTimersByTimeAsync(300)
+    expect(a.store.getState().game.count).toBe(1)
+
+    // health timer の次の判定より前に、guest へ降りて player へ戻る
+    await a.sync.setRole('guest')
+    await vi.advanceTimersByTimeAsync(100)
+    await a.sync.setRole('player')
+    await settle(30)
+
+    expect(selectIsHostSlow(b.store.getState())).toBe(false)
+    expect(peerSlow(hub, a)).not.toBe(true)
+  })
+
   it('presence の書き込みが失敗したら、次の判定で書き直す', async () => {
     const hub = createMemoryHub()
     const b = createHubClient(hub)

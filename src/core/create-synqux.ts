@@ -188,13 +188,13 @@ type SessionSyncState = {
   lastSnapshotBytes: number
 
   /**
-   * この端末が commit した respond の ack 待ち時間 (ackMs) と、ack 到着の端末時刻。
+   * この端末が commit した respond の ack 待ち時間 (ackMs) と、ack 到着の単調時計の値。
    * host の slow 判定用。古い値は health timer が捨てる
    */
   ackSamples: { at: number; ackMs: number }[]
 
   /**
-   * ack を待っている respond の送信開始の端末時刻。ack が届く前でも slow を
+   * ack を待っている respond の送信開始の単調時計の値。ack が届く前でも slow を
    * 判定するために持つ。commit / 放棄のどちらでも必ず外す (残すと slow が戻らない)
    */
   pendingResponds: Map<RequestEnvelope['id'], number>
@@ -1701,6 +1701,14 @@ export const createSynqux = <
     if (session !== null && !isSelfHost(root)) {
       session.syncState.hostWatermarkRefreshed = false
       ordering.endHosting()
+      // 前の任期の respond のうち、別の裁定で適用済みになったものは ack を待つ
+      // 意味がない。health timer の判定の合間に再昇格しても、古い待ちを残さない
+      const { pendingResponds } = session.syncState
+      for (const id of pendingResponds.keys()) {
+        if (ordering.isApplied(id)) {
+          pendingResponds.delete(id)
+        }
+      }
     }
   }
 
@@ -1898,7 +1906,7 @@ export const createSynqux = <
           let abandonedDelivery = false
           let adoptedStored = false
           // ack 待ち時間 (ackMs) の起点。再送を跨いで最初の送信から測る
-          const respondStartedAt = Date.now()
+          const respondStartedAt = performance.now()
           adjudicationSession?.syncState.pendingResponds.set(
             id,
             respondStartedAt,
@@ -1968,7 +1976,7 @@ export const createSynqux = <
           }
 
           // 自分の裁定が commit した respond だけを slow 判定の値にする
-          const ackedAt = Date.now()
+          const ackedAt = performance.now()
           const ackMs = ackedAt - respondStartedAt
           if (measured) {
             adjudicationSession?.syncState.ackSamples.push({
@@ -3108,7 +3116,8 @@ export const createSynqux = <
     let reportedSlow: boolean | null = false
     let slowUpdateInFlight = false
     const evaluateSlow = (): void => {
-      const now = Date.now()
+      // 単調時計で測る。端末時計の変更で、遅延の誤検知や見逃しを起こさない
+      const now = performance.now()
       const { ackSamples, pendingResponds } = syncState
       while (ackSamples[0] && now - ackSamples[0].at > SLOW_WINDOW_MS) {
         ackSamples.shift()
@@ -3244,6 +3253,9 @@ export const createSynqux = <
       }
     }, HEALTH_CHECK_INTERVAL_MS)
     cleanups.push(() => clearInterval(healthTimer))
+    // 購読の終了で host の任期も終える。同じ instance の再購読は接続 id が替わるので、
+    // 前の任期の epoch を使い回さない
+    cleanups.push(() => ordering.endHosting())
 
     // 間引きで保留中の snapshot を、session と接続が生きているうちに transport へ
     // 書き込み依頼する (ADR-0030)。host が普通に退室したときに最新の復帰点を残す
