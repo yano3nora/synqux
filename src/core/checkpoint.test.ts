@@ -204,9 +204,7 @@ describe('snapshot checkpoint (ADR-0021 Decision 4)', () => {
 
   it('respondRequest の ack 待ち中に session が替わっても、旧裁定の後処理を新しい group へ持ち込まない', async () => {
     const hub = createMemoryHub()
-    // slow の presence 変更は host の checkpoint を起こし、旧 group へ snapshot を
-    // 書く。このテストは旧裁定の後処理だけを見るので、slow の判定を外す
-    const client = createHubClient(hub, { slowThresholdMs: 60_000 })
+    const client = createHubClient(hub)
     await client.sync.subscribe({ store: client.store, groupId: GROUP_ID })
 
     // 裁定の ack を保留する。local echo の changed は先に届き適用まで進む

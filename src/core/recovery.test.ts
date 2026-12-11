@@ -157,12 +157,7 @@ describe('sync auto recovery', () => {
     const hub = createMemoryHub()
     const a = createTrackedClient(hub)
     const b = createHubClient(hub, { stallAfterMs: STALL_AFTER_MS })
-    // ack を止めて snapshot を古いまま保つ。slow の presence 変更は host の
-    // checkpoint を起こすので、このテストでは slow の判定を外す
-    const c = createHubClient(hub, {
-      stallAfterMs: STALL_AFTER_MS,
-      slowThresholdMs: 60_000,
-    })
+    const c = createHubClient(hub, { stallAfterMs: STALL_AFTER_MS })
 
     await a.sync.subscribe({ store: a.store, groupId: GROUP_ID })
     await b.sync.subscribe({ store: b.store, groupId: GROUP_ID })
@@ -265,12 +260,7 @@ describe('sync auto recovery', () => {
     const hub = createMemoryHub()
     const a = createTrackedClient(hub)
     const b = createHubClient(hub, { stallAfterMs: STALL_AFTER_MS })
-    // ack を止めて snapshot を古いまま保つ。slow の presence 変更は host の
-    // checkpoint を起こすので、このテストでは slow の判定を外す
-    const c = createHubClient(hub, {
-      stallAfterMs: STALL_AFTER_MS,
-      slowThresholdMs: 60_000,
-    })
+    const c = createHubClient(hub, { stallAfterMs: STALL_AFTER_MS })
 
     await a.sync.subscribe({ store: a.store, groupId: GROUP_ID })
     await b.sync.subscribe({ store: b.store, groupId: GROUP_ID })

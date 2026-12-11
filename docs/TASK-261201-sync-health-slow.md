@@ -48,6 +48,7 @@
     - 非 host は値を持たないので、`slow` は false になる
     - host でなくなった端末は、最後の遅い ack から約 10 秒後に、自分で `slow` を false へ戻す。降格のときの専用の処理は要らない
     - host でなくなった端末は、別の裁定で適用済みになった respond を、ack を待たずに計測から外す
+- `slow` だけの peer の変更では、host は checkpoint を再評価しない。理由: 上りが詰まっている host が、snapshot の保存を増やす
 - 送信をあきらめた respond は、待っている respond から外す。理由: 外さないと経過時間が伸び続け、`slow` が true のまま残る
 
 ### 3. host が presence で `slow` を知らせる
@@ -107,7 +108,6 @@
 - **host の上りが完全に止まった場合**: `slow` は届かない。既存の host 生存監視が担う
 - **通知の遅れ**: `slow` の書き込みも、詰まった上りを通る。警告は遅延と同じだけ遅れて届く
 - **しきい値より少し下の遅延**: 記録に残らない。リスクは小さい
-- **checkpoint の再評価**: `slow` の書き込みは peer の変更として届き、host は checkpoint を再評価する。snapshot が未保存なら、切り替えごとに保存が 1 回増える
 - **契約の変更**: 契約 9 と、契約 19 の `InspectionRecord` の形が変わる。inspections の既定の挙動も変わる。0.x minor で出す
 - **ADR-0030 の Decision 3**: 「全ての裁定を既定で記録する」を、issue #4 の決定で置き換える
 

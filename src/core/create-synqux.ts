@@ -270,6 +270,18 @@ const enqueuePersistedEffect = (
   syncState.pendingPersistedEffects.add(entry)
 }
 
+/** peer の変更が slow だけか (slow 以外の属性がすべて同じ) */
+const isSlowOnlyChange = (before: Peer, after: Peer): boolean => {
+  const { slow: _before, ...restBefore } = before
+  const { slow: _after, ...restAfter } = after
+  const keys = new Set([...Object.keys(restBefore), ...Object.keys(restAfter)])
+  return [...keys].every(
+    (key) =>
+      restBefore[key as keyof typeof restBefore] ===
+      restAfter[key as keyof typeof restAfter],
+  )
+}
+
 /** automation 評価で取得済みの serverNow を request 化へ引き渡す端末内 marker */
 const AUTOMATION_REQUESTED_AT = Symbol('synqux.automationRequestedAt')
 
@@ -2089,7 +2101,15 @@ export const createSynqux = <
   // 唯一の評価機会になる (ADR-0021 Decision 4 の Codex レビュー指摘)
   requestListener.startListening({
     actionCreator: synquxActions.peerUpserted,
-    effect: (_action, listener) => {
+    effect: (action, listener) => {
+      // slow だけの変更は host の導出にも snapshot にも関係しない。ここで checkpoint を
+      // 再評価すると、上りが詰まっている host が snapshot の保存を 1 回増やす
+      const before = (listener.getOriginalState() as TRoot).synqux.connections
+        .entities[action.payload.id]
+      if (before && isSlowOnlyChange(before, action.payload)) {
+        return
+      }
+
       waker.notify()
       resetHostRefreshIfDemoted(listener.getState() as TRoot)
       maybeCheckpoint(listener.getState() as TRoot)

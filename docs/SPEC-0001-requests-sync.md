@@ -57,7 +57,7 @@ synqux は、consumer が認証・認可した**協調的な非敵対クライ�
         - false へ戻るのは、最後の遅い ack から約 10 秒後の判定である。presence の配送の時間が、その後に加わる
         - host でなくなった端末は、別の裁定で適用済みになった respond を、ack を待たずに計測から外す
         - `slow` の書き込みも host の上りを通る。警告は遅延と同じだけ遅れて届く
-        - `slow` の書き込みは peer の変更として届く。host はそこで checkpoint を再評価する
+        - `slow` だけの peer の変更では、host は checkpoint を再評価しない。理由: 上りが詰まっている host が、snapshot の保存を増やす
     - **裁定到達の調査記録 (inspections)**: host は、`ackMs` が `slowThresholdMs` を超えた裁定だけを `transport.inspectResponse` で残す。契約 19 である
         - 記録は `{ requested, responsedBy, epoch, seq, snapshotBytes, ackMs }` で、adapter が `responsed` をサーバ採番で付ける
         - 正常な裁定は残さない。理由: 遅い裁定が大量の記録に埋もれる
