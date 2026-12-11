@@ -177,9 +177,13 @@ type SessionSyncState = {
 
   /**
    * 決定性検出網: host が試し実行した synced (canonical JSON) の request id 控え。
-   * 全量 restore で古い土台の控えを破棄する
+   * 全量 restore で古い土台の控えを破棄する。裁定印 (epoch / seq) も控え、
+   * 別の host の裁定が適用されたときは比べない
    */
-  expectedSyncedByRequest: Map<RequestEnvelope['id'], string>
+  expectedSyncedByRequest: Map<
+    RequestEnvelope['id'],
+    { epoch: number; seq: number; synced: string }
+  >
 
   /**
    * この session で直前に commit した snapshot payload の UTF-8 byte 数
@@ -965,14 +969,28 @@ export const createSynqux = <
   const verifyDeterminism = (
     id: RequestEnvelope['id'],
     actual: TSynced,
+    applied: Pick<RequestEnvelope, 'epoch' | 'seq' | 'responsedBy'>,
+    selfId: Peer['id'] | null,
   ): void => {
-    const expected = session?.syncState.expectedSyncedByRequest.get(id)
+    const trial = session?.syncState.expectedSyncedByRequest.get(id)
 
-    if (expected === undefined) {
+    if (trial === undefined) {
       return
     }
 
     session?.syncState.expectedSyncedByRequest.delete(id)
+
+    // 適用されたのが自分の裁定でなければ比べない。respond の送信中に別の host の
+    // 裁定が適用されると、試し実行とは裁定印 (responsed 等) が違って当然である
+    if (
+      applied.responsedBy !== selfId ||
+      applied.epoch !== trial.epoch ||
+      applied.seq !== trial.seq
+    ) {
+      return
+    }
+
+    const expected = trial.synced
 
     const canonicalActual = canonicalStringify(actual)
 
@@ -1865,10 +1883,11 @@ export const createSynqux = <
               devDeterminismCheck &&
               !(result?.type === 'error' && !result.message)
             ) {
-              adjudicationSession?.syncState.expectedSyncedByRequest.set(
-                id,
-                canonicalStringify(config.selectSynced(next)),
-              )
+              adjudicationSession?.syncState.expectedSyncedByRequest.set(id, {
+                epoch,
+                seq,
+                synced: canonicalStringify(config.selectSynced(next)),
+              })
             }
 
             // ここが裁定の確定点。以後の transport / snapshot 障害で内容を
@@ -1908,6 +1927,21 @@ export const createSynqux = <
             respondStartedAt,
           )
           while (true) {
+            // 裁定した任期が続いているときだけ送る。再送の待機中や ack 待ち中に
+            // 降格すると、凍結済みの response は前の任期のものになる。送らずに
+            // 放棄し、外側の分岐で host / entity / 適用を再評価する
+            if (
+              session !== adjudicationSession ||
+              !selectIsHost(listener.getState() as TRoot) ||
+              ordering.hostingEpoch() !== epoch
+            ) {
+              if (session === adjudicationSession) {
+                ordering.retractIssue(seq)
+              }
+              abandonedDelivery = true
+              break
+            }
+
             try {
               const outcome = await transport.respondRequest(
                 id,
@@ -1926,7 +1960,7 @@ export const createSynqux = <
                   adjudicationSession !== null &&
                   session === adjudicationSession
                 ) {
-                  ordering.retractIssue()
+                  ordering.retractIssue(seq)
                   ingestResponded(
                     adjudicationSession,
                     parseEnvelope(outcome.current),
@@ -1951,7 +1985,7 @@ export const createSynqux = <
                 // 二重発行時は fencing の tiebreak が収束させる (ADR-0002)。
                 // session が替わっていたら ordering は新 session の進行なので触らない
                 if (session === adjudicationSession) {
-                  ordering.retractIssue()
+                  ordering.retractIssue(seq)
                 }
                 abandonedDelivery = true
                 break
@@ -2282,6 +2316,8 @@ export const createSynqux = <
             verifyDeterminism(
               id,
               config.selectSynced(listener.getState() as TRoot),
+              entity,
+              current.synqux.connections.selfId,
             )
 
             // dispatch は同期で、成功した時点で適用は確定している。markApplied を
