@@ -1654,6 +1654,9 @@ export const createSynqux = <
           epoch: envelope.ordering.epoch,
           appliedSeq: envelope.ordering.appliedSeq,
         })
+        // 他の host が checkpoint だけで進めた世代は、envelope に現れない。fence の
+        // epoch も観測に数えないと、古い世代で裁定を続けて snapshot が棄却され続ける
+        ordering.observeFence(envelope.ordering.epoch)
       }
     } catch (error) {
       console.error(error)
@@ -1678,14 +1681,27 @@ export const createSynqux = <
       return
     }
     target.syncState.replayDeliveredIds.delete(request.id)
-    ordering.observe({ epoch: request.epoch, seq: request.seq })
+    ordering.observe({
+      epoch: request.epoch,
+      seq: request.seq,
+      own: isOwnResponse(target.store.getState(), request),
+    })
     target.store.dispatch(synquxActions.requestChanged({ request }))
   }
+
+  /** 自分が裁定した envelope か (ordering.observe の own。世代の維持に使う) */
+  const isOwnResponse = (
+    root: TRoot,
+    request: Pick<RequestEnvelope, 'responsedBy'>,
+  ): boolean =>
+    request.responsedBy !== undefined &&
+    request.responsedBy === root.synqux.connections.selfId
 
   /** 降格を観測したら次の昇格で水位を読み直す (fork が走っていない間の降格も拾う) */
   const resetHostRefreshIfDemoted = (root: TRoot): void => {
     if (session !== null && !isSelfHost(root)) {
       session.syncState.hostWatermarkRefreshed = false
+      ordering.endHosting()
       // 前の任期の ack 待ちは、host の遅延の合図にならない。health timer の判定の
       // 合間に再昇格しても、古い待ちを残さない
       session.syncState.pendingResponds.clear()
@@ -1737,6 +1753,7 @@ export const createSynqux = <
             if (adjudicationSession !== null) {
               adjudicationSession.syncState.hostWatermarkRefreshed = false
             }
+            ordering.endHosting()
             await waker.wait(WAKE_FALLBACK_MS)
             continue
           }
@@ -2230,7 +2247,7 @@ export const createSynqux = <
           // 負荷軽減のため dispatch せず console へ直接出力する (ADR-0008)
           if (entity.result?.type === 'error' && !entity.result.message) {
             emitLog(current, entity.result)
-            ordering.markApplied(seq, id)
+            ordering.markApplied(seq, id, entity.epoch)
             deliverySyncState.replayDeliveredIds.delete(id)
             waker.notify() // 適用完了: 次の seq を待つ fork を起こす
             resolvePendingDispatch(entity.result)
@@ -2272,7 +2289,7 @@ export const createSynqux = <
             // appliedSeq が進んでいない」観測窓を作らない — この窓があると
             // 他 fork が rival 消失を「自分が勝者」と誤認し得る。
             // NOTE dispatch **前**への前倒しは不可 (失敗時に seq が永久欠番になる)
-            ordering.markApplied(seq, id)
+            ordering.markApplied(seq, id, entity.epoch)
             deliverySyncState.replayDeliveredIds.delete(id)
             waker.notify() // 適用完了: 次の seq を待つ fork を起こす
 
@@ -2877,7 +2894,11 @@ export const createSynqux = <
           }
 
           const request = parseEnvelope(envelope)
-          ordering.observe({ epoch: request.epoch, seq: request.seq })
+          ordering.observe({
+            epoch: request.epoch,
+            seq: request.seq,
+            own: isOwnResponse(store.getState(), request),
+          })
 
           // restore タイミング次第で裁定済み request が added で届く。
           // 裁定済みのものは changed 相当として適用側の待機 loop に回す。
@@ -2911,7 +2932,11 @@ export const createSynqux = <
           // (敗者の再裁定など)。replay 印を外して live の発火対象へ戻す
           syncState.replayDeliveredIds.delete(request.id)
 
-          ordering.observe({ epoch: request.epoch, seq: request.seq })
+          ordering.observe({
+            epoch: request.epoch,
+            seq: request.seq,
+            own: isOwnResponse(store.getState(), request),
+          })
           store.dispatch(synquxActions.requestChanged({ request }))
         },
 
@@ -2947,7 +2972,11 @@ export const createSynqux = <
     if (transport.subscribeSnapshotFence) {
       const unsubscribeFence = transport.subscribeSnapshotFence(
         groupId,
-        (fence) => updatePersistedWatermark(syncState, fence),
+        (fence) => {
+          updatePersistedWatermark(syncState, fence)
+          // 他の host の checkpoint が進めた世代を、次の裁定で跨ぐ (refreshHostWatermark と同じ)
+          ordering.observeFence(fence.epoch)
+        },
       )
       cleanups.push(unsubscribeFence)
     }
@@ -3218,6 +3247,9 @@ export const createSynqux = <
       }
     }, HEALTH_CHECK_INTERVAL_MS)
     cleanups.push(() => clearInterval(healthTimer))
+    // 購読の終了で host の任期も終える。同じ instance の再購読は接続 id が替わるので、
+    // 前の任期の epoch を使い回さない
+    cleanups.push(() => ordering.endHosting())
 
     // 間引きで保留中の snapshot を、session と接続が生きているうちに transport へ
     // 書き込み依頼する (ADR-0030)。host が普通に退室したときに最新の復帰点を残す

@@ -25,6 +25,126 @@ describe('host migration 境界', () => {
     vi.useRealTimers()
   })
 
+  it('epoch は host が同じ間は進まず、host が替わると進む', async () => {
+    const hub = createMemoryHub()
+    const a = createHubClient(hub)
+    const b = createHubClient(hub)
+    await a.sync.subscribe({ store: a.store, groupId: GROUP_ID })
+    await b.sync.subscribe({ store: b.store, groupId: GROUP_ID })
+    await settle()
+
+    // host は b。同じ host の裁定は、同じ世代のままである
+    for (let index = 0; index < 3; index += 1) {
+      a.store.dispatch({ type: 'game/increment', payload: 1 })
+      await settle(5)
+    }
+    expect(hub.inspect.requests(GROUP_ID).map((r) => r.epoch)).toEqual([
+      1, 1, 1,
+    ])
+    expect(hub.inspect.snapshotFence(GROUP_ID)).toEqual({
+      epoch: 1,
+      appliedSeq: 3,
+    })
+
+    // 最後に接続した c が host になり、世代が進む
+    const c = createHubClient(hub)
+    await subscribeSettled(c, { groupId: GROUP_ID })
+    await settle()
+    for (let index = 0; index < 2; index += 1) {
+      a.store.dispatch({ type: 'game/increment', payload: 1 })
+      await settle(5)
+    }
+
+    expect(hub.inspect.requests(GROUP_ID).map((r) => r.epoch)).toEqual([
+      1, 1, 1, 2, 2,
+    ])
+    expect(c.store.getState().game.count).toBe(5)
+    expect(a.store.getState().game.count).toBe(5)
+  })
+
+  it('同じ端末の再昇格は、別の host が裁定していなくても新しい epoch になる', async () => {
+    const hub = createMemoryHub()
+    const a = createHubClient(hub)
+    const b = createHubClient(hub)
+    await a.sync.subscribe({ store: a.store, groupId: GROUP_ID })
+    await b.sync.subscribe({ store: b.store, groupId: GROUP_ID })
+    await settle()
+
+    // host は b。1 回裁定してから guest へ降り、何も起きないうちに player へ戻る
+    a.store.dispatch({ type: 'game/increment', payload: 1 })
+    await settle(5)
+    await b.sync.setRole('guest')
+    await settle(5)
+    expect(selectIsHost(a.store.getState())).toBe(true)
+    await b.sync.setRole('player')
+    await settle(5)
+    expect(selectIsHost(b.store.getState())).toBe(true)
+
+    a.store.dispatch({ type: 'game/increment', payload: 1 })
+    await settle(5)
+
+    expect(hub.inspect.requests(GROUP_ID).map((r) => r.epoch)).toEqual([1, 2])
+    expect(hub.inspect.snapshotFence(GROUP_ID)).toEqual({
+      epoch: 2,
+      appliedSeq: 2,
+    })
+  })
+
+  it('別の host が checkpoint だけで進めた epoch を、再昇格した host が跨ぐ', async () => {
+    const hub = createMemoryHub()
+    const a = createHubClient(hub)
+    const b = createHubClient(hub)
+    await a.sync.subscribe({ store: a.store, groupId: GROUP_ID })
+    await b.sync.subscribe({ store: b.store, groupId: GROUP_ID })
+    await settle()
+
+    // host は b (peer-2)。b の snapshot 保存を止め、snapshot が無いまま降格させる
+    const heldSnapshot = hub.faults.holdSnapshot('peer-2')
+    a.store.dispatch({ type: 'game/increment', payload: 1 })
+    await settle(5)
+    expect(hub.inspect.snapshotFence(GROUP_ID)).toBeNull()
+
+    // a が昇格し、裁定はせずに checkpoint だけを保存する
+    await b.sync.setRole('guest')
+    await settle(10)
+    expect(hub.inspect.snapshotFence(GROUP_ID)).toEqual({
+      epoch: 2,
+      appliedSeq: 1,
+    })
+
+    // b が再昇格して裁定する。a の checkpoint の epoch を跨いでいること
+    await b.sync.setRole('player')
+    await settle(10)
+    a.store.dispatch({ type: 'game/increment', payload: 1 })
+    await settle(5)
+    heldSnapshot.release()
+    await settle(5)
+
+    expect(hub.inspect.requests(GROUP_ID).map((r) => r.epoch)).toEqual([1, 3])
+    expect(hub.inspect.snapshotFence(GROUP_ID)).toEqual({
+      epoch: 3,
+      appliedSeq: 2,
+    })
+  })
+
+  it('同じ instance の再購読は、前の購読の epoch を使い回さない', async () => {
+    const hub = createMemoryHub()
+    const a = createHubClient(hub)
+    await a.sync.subscribe({ store: a.store, groupId: GROUP_ID })
+    await settle()
+    a.store.dispatch({ type: 'game/increment', payload: 1 })
+    await settle(5)
+
+    await a.sync.unsubscribe()
+    await subscribeSettled(a, { groupId: GROUP_ID })
+    await settle()
+    a.store.dispatch({ type: 'game/increment', payload: 1 })
+    await settle(5)
+
+    expect(hub.inspect.requests(GROUP_ID).map((r) => r.epoch)).toEqual([1, 2])
+    expect(a.store.getState().game.count).toBe(2)
+  })
+
   it('host が未応答 request を残して切断しても、次点の端末が昇格して引き継ぎ処理する', async () => {
     const hub = createMemoryHub()
     const a = createHubClient(hub)
