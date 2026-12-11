@@ -1929,6 +1929,7 @@ export const createSynqux = <
             ) {
               if (session === adjudicationSession) {
                 ordering.retractIssue(seq)
+                ordering.renewEpoch()
               }
               abandonedDelivery = true
               break
@@ -1978,6 +1979,8 @@ export const createSynqux = <
                 // session が替わっていたら ordering は新 session の進行なので触らない
                 if (session === adjudicationSession) {
                   ordering.retractIssue(seq)
+                  // やり直しの裁定を、放棄した response の再送と区別させる
+                  ordering.renewEpoch()
                 }
                 abandonedDelivery = true
                 break

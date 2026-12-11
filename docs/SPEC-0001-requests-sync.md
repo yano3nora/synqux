@@ -42,6 +42,7 @@ synqux は、consumer が認証・認可した**協調的な非敵対クライ�
     - transport のイベント順序も request id (端末時計) も信頼せず、host が裁定時に連番 `(epoch, seq)` を封筒へ焼き込む。全端末は「appliedSeq + 1 の seq を適用する」規則で適用順を線形化する。同一 seq の衝突 (dual-host 窓) は (epoch 降順, responsedBy 辞書順降順) の決定的 tiebreak で全端末が同じ勝者に合意する
     - **任期の境界**: host は、裁定した任期が続いているときだけ respond を送る
         - 再送の待機中や ack 待ち中に降格を観測したら、凍結済みの response を送らずに捨てる。request は、その時点の host が裁定し直す
+        - 送信を放棄した裁定をやり直すときは、新しい epoch を取る。理由: 放棄した response は、ack が失われただけで保存済みのことがある。同じ `(epoch, seq)` でやり直すと、CAS が再送とみなして保存済みの裁定を上書きする
         - seq の発行の取り消しは、その seq が現在の発行と同じときだけ行う。理由: 前の任期の respond が遅れて棄却されても、新しい任期の発行を取り消さない
     - → 到着順がバラついても全端末の適用順は host 基準で一致する。封筒に焼かれた seq 自体が「実際に適用された順序」の ground truth (requests export を seq 順に並べれば適用列が復元できる)
 - **reducer の作り方 (validation = result)** — `src/core/results.ts` (`withDefaultResult` / `withErrorResult` / `generateResult`)

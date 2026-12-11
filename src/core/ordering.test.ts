@@ -82,6 +82,16 @@ describe('createOrdering (ADR-0002)', () => {
       expect(ordering.issueSeq()).toBe(1) // 再発行は同じ seq (衝突は tiebreak が収束)
     })
 
+    it('renewEpoch の後の beginHosting は、前の epoch を跨ぐ', () => {
+      const ordering = createOrdering()
+      expect(ordering.beginHosting()).toBe(1)
+      expect(ordering.beginHosting()).toBe(1)
+
+      ordering.renewEpoch()
+      expect(ordering.state().epoch).toBe(1) // 状態の epoch は変えない
+      expect(ordering.beginHosting()).toBe(2)
+    })
+
     it('retractIssue は、現在の発行と違う seq では取り消さない', () => {
       const ordering = createOrdering()
       // seq 1 を発行した request は、別の host の裁定で適用済みになった

@@ -98,6 +98,39 @@ describe('host の任期の境界', () => {
     expect(a.store.getState().game.log).toEqual(b.store.getState().game.log)
   })
 
+  it('放棄した裁定をやり直しても、保存済みの裁定を上書きしない', async () => {
+    const { hub, a, b } = await arrange()
+    // 注入した ack の失敗は console.error へ出る (想定内)
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    // a の checkpoint を止める。保存済みの snapshot があると、b は catch-up barrier で
+    // 裁定を待つので、この経路を通らない
+    hub.faults.holdSnapshot('peer-1')
+    // b の裁定は保存されるが、ack と b への変更の配送が失われる
+    hub.faults.loseAck('000000000001')
+    hub.faults.drop({
+      requestId: '000000000001',
+      to: 'peer-2',
+      event: 'changed',
+    })
+    a.store.dispatch({ type: 'game/increment', payload: 1 })
+    await vi.advanceTimersByTimeAsync(50)
+    const stored = hub.inspect.requests(GROUP_ID)[0]!
+    expect(stored.seq).toBe(1)
+    expect(a.store.getState().game.count).toBe(1)
+
+    // b は降格して裁定を放棄し、別の裁定を挟まずに再昇格する
+    await b.sync.setRole('guest')
+    await settle(5)
+    await b.sync.setRole('player')
+    await settle(60)
+
+    // 保存済みの裁定は変わらず、b もその裁定を適用する
+    expect(hub.inspect.requests(GROUP_ID)[0]).toEqual(stored)
+    expect(b.store.getState().game).toEqual(a.store.getState().game)
+    consoleError.mockRestore()
+  })
+
   it('降格の後は、前の任期の裁定を再送しない', async () => {
     const { hub, a, b, sent } = await arrange()
     // 注入した respond の失敗は console.error へ出る (想定内)

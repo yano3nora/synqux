@@ -81,6 +81,14 @@ export type Ordering = {
    */
   retractIssue(seq: number): void
 
+  /**
+   * 次の裁定で、必ず新しい epoch を取らせる。送信を放棄した裁定をやり直すときに使う。
+   * 放棄した response は、ack が失われただけで保存済みのことがある。同じ
+   * (epoch, seq) でやり直すと、CAS が再送とみなして保存済みの裁定を上書きする。
+   * epoch を変えれば CAS は棄却し、保存済みの裁定が read-back で採用される
+   */
+  renewEpoch(): void
+
   /** 「この request を適用した後」の snapshot 用順序状態 (ack await 前に評価固定する) */
   stateWith(seq: number, id: RequestEnvelope['id']): OrderingState
 
@@ -213,6 +221,13 @@ export const createOrdering = (): Ordering => {
       }
 
       return myEpoch
+    },
+
+    renewEpoch() {
+      if (myEpoch !== null) {
+        maxSeenEpoch = Math.max(maxSeenEpoch, myEpoch)
+        myEpoch = null
+      }
     },
 
     issueSeq() {
