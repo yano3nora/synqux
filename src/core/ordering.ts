@@ -75,9 +75,11 @@ export type Ordering = {
    * 発行の取り消し (respondRequest が throw したときの復旧用)
    * 永続化に成功していた場合は同一 seq の二重発行 = 衝突になり得るが、
    * それは fencing の tiebreak が収束させる。発行済みが残って host が
-   * 永久停止するより軽症、という判断
+   * 永久停止するより軽症、という判断。
+   * 取り消すのは、seq が現在の発行と一致するときだけ。前の任期の respond が遅れて
+   * 失敗したときに、別の request の新しい発行を取り消さない
    */
-  retractIssue(): void
+  retractIssue(seq: number): void
 
   /** 「この request を適用した後」の snapshot 用順序状態 (ack await 前に評価固定する) */
   stateWith(seq: number, id: RequestEnvelope['id']): OrderingState
@@ -229,9 +231,11 @@ export const createOrdering = (): Ordering => {
       return myIssuedSeq > appliedSeq
     },
 
-    retractIssue() {
+    retractIssue(seq) {
       // 自分の発行だけを畳む。観測済み seq (gap の証拠) は残す
-      myIssuedSeq = appliedSeq
+      if (myIssuedSeq === seq) {
+        myIssuedSeq = appliedSeq
+      }
     },
 
     stateWith(seq, id) {
