@@ -48,6 +48,9 @@ synqux は、consumer が認証・認可した**協調的な非敵対クライ�
         - 再送の待機中や ack 待ち中に降格を観測したら、凍結済みの response を送らずに捨てる。request は、その時点の host が裁定し直す
         - 送信を放棄した裁定をやり直すときは、新しい ballot を取る。理由: 放棄した response は、ack が失われただけで保存済みのことがある。同じ `(ballot, seq)` でやり直すと、CAS が再送とみなして保存済みの裁定を上書きする
         - seq の発行の取り消しは、その seq が現在の発行と同じときだけ行う。理由: 前の任期の respond が遅れて棄却されても、新しい任期の発行を取り消さない
+        - 裁定 fork は、起動した session に属する。session が終わると、次に裁定へ進む前に終わる。次の session は、購読で request を受け取り直して、新しい fork を起動する。理由: teardown は session を消した後で store を片づけるので、その間の store はまだ host に見える。前の session の respond が結果を返さなくても、次の session の裁定を止めない
+        - 昇格の後の水位の読み直しは、始めた任期が続いているときだけ完了扱いにする。理由: 降格と再昇格をまたいで届いた応答は、前の任期の時点の snapshot である
+        - core は、送信の前にだけ任期を確かめる。送った後の書き込みは止めない。adapter の内部の再試行も同じである。降格の後に保存された裁定は、tiebreak、再裁定、restore が収束させる
         - session の終了も任期の終わりである。host は未適用の seq の発行を捨て、次の裁定で新しい ballot を取る。理由: 裁定 fork は session が替わると送信を放棄するので、発行を残すと次の session の裁定が止まる
         - session の開始では、request の added の重複判定を初期化する。理由: 前の session で受け取った未適用の request を、次の session の購読で受け取り直す
     - → 到着順がバラついても全端末の適用順は host 基準で一致する。封筒に焼かれた seq 自体が「実際に適用された順序」の ground truth (requests export を seq 順に並べれば適用列が復元できる)
@@ -165,7 +168,7 @@ NOTE: `markApplied` を dispatch **前**へ前倒しする案は不可 (dispatch
 
 | 分類 | 寿命・リセット | 現在の該当 (create-synqux.ts) |
 | --- | --- | --- |
-| **instance 寿命** | `createSynqux()` から破棄まで。リセットしない | `waker` / `hostForkActive` / `hashSequence` / `lastNotifiedPhase` (phase 通知 dedup) / `session` 参照・`subscribing`・`teardownInFlight` (subscribe 排他) / `evaluateAutomationsAfterApply` (session 開始時に差し替え) |
+| **instance 寿命** | `createSynqux()` から破棄まで。リセットしない | `waker` / `hostForkActive` (裁定 fork の登録。session の世代の番号を持ち、世代が違えば次の fork を起動する) / `sessionGeneration` / `hashSequence` / `lastNotifiedPhase` (phase 通知 dedup) / `session` 参照・`subscribing`・`teardownInFlight` (subscribe 排他) / `evaluateAutomationsAfterApply` (session 開始時に差し替え) |
 | **group 進行** | session を**跨いで持ち越す** (`ordering` は snapshot restore で置換、`lastPrunedBeforeSeq` は単調に持ち越すのみ) | `ordering` (appliedSeq / ballot / 適用窓 / added dedup) / `lastPrunedBeforeSeq`。同一 group への再 subscribe で「どこまで適用済みか」を保持するために必須 — この持ち越しゆえに**同一 instance の別 groupId 再 subscribe は非サポート** (subscribe の JSDoc、checkpoint は `observedSyncEvidence` ガードで書き込み事故だけを防ぐ) |
 | **session 寿命** | `SubscriptionSession.syncState` が所有し、session 破棄と同時に不可達 | `SessionSyncState`: replay 印 / barrier 通過フラグ / 同期証拠 / persisted watermark / persisted effect queue (timer だけ teardown で資源解放) / standalone persisted queue / checkpoint 走行中フラグ / 決定性検出の試し実行控え |
 
