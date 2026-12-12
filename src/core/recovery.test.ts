@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHub } from '../testing/memory-hub.js'
 import { selectSyncHealth } from './selectors.js'
+import { APPLIED_WINDOW_SIZE } from './ordering.js'
 import { synquxActions } from './slice.js'
+import { buildSnapshotPayload } from './snapshot.js'
 import { createClient, createHubClient, settle } from './test-fixtures.js'
-import type { SynquxTransport } from './types.js'
+import { SYNQUX_SCHEMA_VERSION, type SynquxTransport } from './types.js'
 
 const GROUP_ID = 'group-recovery'
 const STALL_AFTER_MS = 5_000
@@ -110,6 +112,54 @@ const arrangeDualHostEarlyApply = async () => {
   return { hub, a, b, c }
 }
 
+/**
+ * a が request X を seq 1 で裁定して適用した後、裁定をやめる。
+ * 別の host が request Y を同じ seq 1 で裁定した状況を、素の transport で作る。
+ * 誰も再裁定しないので、seq は進まず gap は出ない
+ */
+const arrangeSameSeqRival = async () => {
+  const hub = createMemoryHub()
+  const a = createTrackedClient(hub)
+  await a.sync.subscribe({ store: a.store, groupId: GROUP_ID })
+  await settle(10)
+  a.store.dispatch({ type: 'game/increment', payload: 1 })
+  await settle(10)
+  await a.sync.setRole('guest')
+  await settle(5)
+
+  const rival = hub.createTransport()
+  const { selfId } = await rival.connect({ groupId: GROUP_ID, role: 'guest' })
+  const adjudicate = async (seq: number, payload: number): Promise<string> => {
+    const { id } = await rival.pushRequest({
+      v: SYNQUX_SCHEMA_VERSION,
+      groupId: GROUP_ID,
+      action: { type: 'game/increment', payload: JSON.stringify(payload) },
+      requested: Date.now(),
+      requestedBy: selfId,
+    })
+    void rival.respondRequest(
+      id,
+      {
+        ballot: 9,
+        seq,
+        responsedBy: selfId,
+        responsed: Date.now(),
+        result: null,
+      },
+      null,
+    )
+    return id
+  }
+  const rivalRequestId = await adjudicate(1, 10)
+  await settle(5)
+
+  // ここまでの load は、subscribe と昇格の水位の読み直しである
+  const loads = a.loadSnapshot.mock.calls.length
+  expect(a.store.getState().game.log).toEqual(['increment:1'])
+
+  return { hub, a, rival, rivalRequestId, adjudicate, loads }
+}
+
 describe('sync auto recovery', () => {
   beforeEach(() => {
     vi.useFakeTimers()
@@ -151,6 +201,95 @@ describe('sync auto recovery', () => {
     expect(a.store.getState().game.log).toEqual(['increment:10', 'increment:1'])
     expect(selectSyncHealth(a.store.getState()).phase).toBe('ok')
     expect(a.loadSnapshot).toHaveBeenCalledTimes(2)
+  })
+
+  it('敗者を先に適用した端末は、解決しない衝突を snapshot で照合し、gap が無くても正史へ収束する', async () => {
+    const { a, rival, rivalRequestId, loads } = await arrangeSameSeqRival()
+    await rival.saveSnapshot(
+      GROUP_ID,
+      buildSnapshotPayload({
+        synced: { result: null, count: 10, log: ['increment:10'] },
+        ordering: { ballot: 9, appliedSeq: 1, applied: { 1: rivalRequestId } },
+      }),
+      { ballot: 9, appliedSeq: 1 },
+    )
+
+    // 通常の敗者は、host の再裁定ですぐ解決する。その間は照合しない
+    await vi.advanceTimersByTimeAsync(STALL_AFTER_MS - 2_000)
+    expect(a.loadSnapshot).toHaveBeenCalledTimes(loads)
+
+    await vi.advanceTimersByTimeAsync(4_000)
+    await settle(10)
+
+    expect(a.store.getState().game.log).toEqual(['increment:10'])
+    expect(selectSyncHealth(a.store.getState()).phase).toBe('ok')
+    expect(a.loadSnapshot).toHaveBeenCalledTimes(loads + 1)
+  })
+
+  it('健全な端末は、残った敗者を snapshot で 1 回だけ照合し、result を含めて state を変えない', async () => {
+    const { a, loads } = await arrangeSameSeqRival()
+    const before = a.store.getState().game
+    expect(before.result).toMatchObject({ type: 'success' })
+
+    await advanceToResubscribe()
+    await settle(10)
+    expect(a.loadSnapshot).toHaveBeenCalledTimes(loads + 1)
+
+    await advanceToResubscribe()
+    await advanceToRestore()
+    await settle(10)
+
+    expect(a.store.getState().game).toBe(before)
+    expect(selectSyncHealth(a.store.getState()).phase).toBe('ok')
+    expect(a.loadSnapshot).toHaveBeenCalledTimes(loads + 1)
+  })
+
+  it('snapshot が自端末より古い間は判定できないので、照合を 3 回まで試し直す', async () => {
+    const { a, hub, loads } = await arrangeSameSeqRival()
+    // 正史の snapshot がまだ保存されていない状況にする
+    const payload = hub.inspect.snapshot(GROUP_ID)!
+    a.loadSnapshot.mockResolvedValue(
+      payload.replace('"appliedSeq":1', '"appliedSeq":0'),
+    )
+
+    for (let i = 0; i < 6; i += 1) {
+      await advanceToResubscribe()
+    }
+
+    expect(a.store.getState().game.log).toEqual(['increment:1'])
+    expect(selectSyncHealth(a.store.getState()).phase).toBe('ok')
+    expect(a.loadSnapshot).toHaveBeenCalledTimes(loads + 3)
+  })
+
+  it('解決しない衝突が直近適用窓から外れたら、すぐ snapshot で照合して正史へ収束する', async () => {
+    const { a, rival, adjudicate, loads } = await arrangeSameSeqRival()
+
+    // 正史は seq 1 の後も進む。a は自分の seq 1 の上に、後続を適用していく
+    const applied: Record<number, string> = {}
+    const log = ['increment:10']
+    for (let seq = 2; seq <= APPLIED_WINDOW_SIZE + 2; seq += 1) {
+      applied[seq] = await adjudicate(seq, 1)
+      log.push('increment:1')
+    }
+    await rival.saveSnapshot(
+      GROUP_ID,
+      buildSnapshotPayload({
+        synced: { result: null, count: 10 + log.length - 1, log },
+        ordering: {
+          ballot: 9,
+          appliedSeq: APPLIED_WINDOW_SIZE + 2,
+          applied,
+        },
+      }),
+      { ballot: 9, appliedSeq: APPLIED_WINDOW_SIZE + 2 },
+    )
+
+    // stallAfterMs を待たない。窓から外れた衝突は、後から判定できない
+    await vi.advanceTimersByTimeAsync(STALL_AFTER_MS - 2_000)
+
+    expect(a.store.getState().game.log).toEqual(log)
+    expect(selectSyncHealth(a.store.getState()).phase).toBe('ok')
+    expect(a.loadSnapshot).toHaveBeenCalledTimes(loads + 1)
   })
 
   it('restore snapshot より先の再裁定 envelope を再評価して収束する', async () => {
