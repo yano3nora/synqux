@@ -762,7 +762,9 @@ export const createSynqux = <
   // 裁定が残る間は差し替えを保留し、全て捌けた時点で反映する
   let rootReducer: Reducer<TRoot> = config.rootReducer
   let pendingRootReducer: Reducer<TRoot> | null = null
-  const inflightAdjudications = new Set<RequestEnvelope['id']>()
+  // 値は、登録した裁定 fork の session の世代。前の世代の fork が遅れて終わっても、
+  // 次の世代の fork の登録を消さない
+  const inflightAdjudications = new Map<RequestEnvelope['id'], number>()
   const settleRootReducer = (): void => {
     if (inflightAdjudications.size === 0 && pendingRootReducer) {
       rootReducer = pendingRootReducer
@@ -932,7 +934,7 @@ export const createSynqux = <
 
   // ---------------------------------------------------------------
   // engine 状態の所有権 (SPEC-0001「engine 状態の所有権」を正とする)
-  // - instance 寿命: waker / hostForkActive / phase 通知 dedup 等の機構部品
+  // - instance 寿命: waker / hostForkActive / sessionGeneration / phase 通知 dedup 等の機構部品
   // - group 進行: ordering / lastPrunedBeforeSeq (session を跨いで持ち越す。
   //   同一 instance の別 group 再利用は非サポート — subscribe の JSDoc 参照)
   // - session 寿命: SessionSyncState (SubscriptionSession が所有)
@@ -1094,6 +1096,13 @@ export const createSynqux = <
     pending.resolve(result as Result<TAction>)
   }
 
+  /**
+   * session の世代の番号。session の終了で進める。裁定 fork は起動のときの値を控え、
+   * 値が変わったら終わる。session の object で比べないのは、購読の開始と同期に added を
+   * 配送する adapter では、fork の起動が session の代入より前になるからである
+   */
+  let sessionGeneration = 0
+
   const endSubscriptionSession = (
     subscriptionSession: SubscriptionSession,
   ): void => {
@@ -1102,6 +1111,12 @@ export const createSynqux = <
     }
 
     session = null
+    sessionGeneration += 1
+    // 前の世代の fork の登録を捨てる。respond の結果が返らない fork は finally に
+    // 来ないので、ここで捨てないと登録が残る。保留中の判定器の差し替えも進める
+    hostForkActive.clear()
+    inflightAdjudications.clear()
+    settleRootReducer()
     // 送信中の裁定は、fork が session の違いで放棄する。発行はここで捨てる
     ordering.abandonIssue()
     const error = new Error('synqux was unsubscribed before dispatch completed')
@@ -1668,7 +1683,7 @@ export const createSynqux = <
    * (誰かが適用済みかもしれず、再採番は適用列の分岐を作る)。直列ゲートで
    * その適用を待ってから次の裁定に進む
    */
-  const hostForkActive = new Set<RequestEnvelope['id']>()
+  const hostForkActive = new Map<RequestEnvelope['id'], number>()
 
   /**
    * 昇格直後の水位読み直し (ADR-0029 Decision 3)。load できた snapshot の fence は
@@ -1678,6 +1693,7 @@ export const createSynqux = <
   const refreshHostWatermark = async (
     target: SubscriptionSession,
   ): Promise<void> => {
+    const term = target.syncState.demotions
     try {
       const payload = await transport.loadSnapshot(target.groupId)
       if (payload && session === target) {
@@ -1690,8 +1706,13 @@ export const createSynqux = <
     } catch (error) {
       console.error(error)
     } finally {
-      // 読み直し中に降格していたら完了扱いにしない (次の昇格で再度読み直す)
-      if (session === target && isSelfHost(target.store.getState())) {
+      // 読み直し中に降格していたら完了扱いにしない (次の昇格で再度読み直す)。
+      // 降格の後に再昇格していても同じ。読めた snapshot は前の任期の時点のものである
+      if (
+        session === target &&
+        target.syncState.demotions === term &&
+        isSelfHost(target.store.getState())
+      ) {
         target.syncState.hostWatermarkRefreshed = true
       }
       target.syncState.hostWatermarkRefresh = null
@@ -1732,10 +1753,13 @@ export const createSynqux = <
     },
     id: RequestEnvelope['id'],
   ): void => {
-    if (hostForkActive.has(id)) {
+    // fork は起動した世代の session に属する。前の世代の fork が respond の結果を
+    // 待ったまま残っていても、次の session は同じ request に新しい fork を起動する
+    const generation = sessionGeneration
+    if (hostForkActive.get(id) === generation) {
       return
     }
-    hostForkActive.add(id)
+    hostForkActive.set(id, generation)
 
     listener.fork(async () => {
       try {
@@ -1749,6 +1773,14 @@ export const createSynqux = <
           // 挟まないため、state を読む前に取得しておく (既知の問題①と同じ構図の
           // 予防)。取得失敗時は端末時計で代用する (correctness に不使用)
           const responsed = await transport.serverNow().catch(() => Date.now())
+
+          // session が終わっていたら、fork も終える。teardown は session を消した後で
+          // store を片づけるので、その間の store はまだ host に見える。次の session は、
+          // 購読で request を受け取り直して、新しい fork を起動する
+          // session の終了の途中で起動した fork は、世代が同じでも session が無い
+          if (sessionGeneration !== generation || session === null) {
+            break
+          }
 
           const current = listener.getState() as TRoot
           const entity = current.synqux.requests.entities[id]
@@ -1864,7 +1896,7 @@ export const createSynqux = <
           )
 
           // ここから fork 終了 (自端末適用 or 離脱) まで判定器の差し替えを保留する
-          inflightAdjudications.add(id)
+          inflightAdjudications.set(id, generation)
 
           try {
             // reducer が唯一の判定器: rootReducer の試し実行で成否を判定する
@@ -2126,8 +2158,13 @@ export const createSynqux = <
           // changed の適用完了まで fork を生存させ、敗者化も自ら再裁定する
         }
       } finally {
-        hostForkActive.delete(id)
-        inflightAdjudications.delete(id)
+        // 次の世代の fork の登録は消さない
+        if (hostForkActive.get(id) === generation) {
+          hostForkActive.delete(id)
+        }
+        if (inflightAdjudications.get(id) === generation) {
+          inflightAdjudications.delete(id)
+        }
         settleRootReducer()
       }
     })
