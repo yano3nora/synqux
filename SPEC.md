@@ -54,7 +54,7 @@ synqux は、consumer が認証・認可した**協調的な非敵対クライ�
     - → tab freeze 等で「presence は生きているが host が沈黙する」停止 (ADR-0016 で実測再現) が、閾値経過で自動的に migration へ倒れる。`hostLiveness: false` で無効化できる
 - **各端末の request 処理 fork** — `src/core/create-synqux.ts` (`requestListener`)
     - 全端末が request ごとに fork を持ち、「自分が host か」を監視し続ける。fork は request が適用されるまで生存し、dual-host 窓の敗者の再裁定も引き受ける (ADR-0002)。待機はイベント駆動 (state 変化の notify) で、ポーリングは安全網のみ
-    - host は「未適用の裁定済み request が残る間」と「自分の appliedSeq が耐久化済み水位 (snapshot fence) より遅れている間」は裁定しない (直列裁定ゲート + catch-up barrier、ADR-0029)。水位は昇格直後に snapshot を読み直して確定し、fence 購読で最新に保つ。裁定の書き込みは観測済み response との CAS で、他 host の確定済み裁定は置換できず、棄却時は返された現在値を採用する
+    - host は「未適用の裁定済み request が残る間」と「自分の appliedSeq が耐久化済み水位 (snapshot fence) より遅れている間」は裁定しない (直列裁定ゲート + catch-up barrier、ADR-0029)。水位は昇格直後に snapshot を読み直して確定し、fence 購読で最新に保つ。裁定の書き込みは観測済み response との CAS で、観測していない他 host の確定済み裁定は置換できず、棄却時は返された現在値を採用する。観測した裁定を敗者と判定した host は、その裁定を置換できる。降格を知らない旧 host もこれに当たる (既知トレードオフ「旧 host による正史の裁定の上書き」)
     - → host 不在・migration 中に届いた request も、誰かが host に昇格した時点で処理される。キュー処理のような排他制御を分散環境で実現している
 - **順序保証 (host 採番 seq)** — `src/core/ordering.ts`, `src/core/create-synqux.ts` (`responseListener`)
     - transport のイベント順序も request id (端末時計) も信頼せず、host が裁定時に連番 `(ballot, seq)` を封筒へ焼き込む。全端末は「appliedSeq + 1 の seq を適用する」規則で適用順を線形化する。同一 seq の衝突 (dual-host 窓) は (ballot 降順, responsedBy 辞書順降順) の決定的 tiebreak で全端末が同じ勝者に合意する
@@ -158,7 +158,7 @@ tutorial は instance の `synqux.unsubscribe()` で現在の購読を破棄し�
 | ② clock skew による request の取りこぼし (v1 の isDelayed ドロップ) | **seq 化で機構ごと根絶** (Phase 3 / ADR-0002)。順序が request id と無関係になり、遅配 request は次の seq を貰って普通に適用される | 反転テスト: `src/core/characterization.test.ts` |
 | ①′ responseListener の二重 dispatch 窓: check-then-act (isApplied チェック → dispatch → await → markApplied) の窓に同一 changed の同時二重配送が入ると二重適用され、**非冪等 action が静かに壊れる** | dispatch 直前に同期的な処理中ガード (`ordering.beginProcessing`) を立て、markApplied 後 finally で解放 (synqux Phase 1 で修正)。失敗時は解放して再配送での retry 余地を残す | `src/core/create-synqux.ts` (responseListener) / `src/core/ordering.ts`、再現テスト: `src/core/characterization.test.ts` |
 | response 永久欠落 / dual-host 早期適用による seq gap | sync health で検知し、requests 再購読 → snapshot restore を 1 巡。失敗時だけ unrecoverable を通知 (ADR-0004) | `src/core/create-synqux.ts`、再現テスト: `src/core/recovery.test.ts` |
-| 敗者を先に適用した端末に gap が出ない分岐。敗者が再裁定されないまま直近適用窓から外れると、seq は進まず sync health は `ok` のままになる | 適用済みの seq に未適用の裁定が残る状態を「解決しない衝突」として記録する。`stallAfterMs` を超えて残るか、窓から外れたら、snapshot で照合する。裁定印ではどちらが正史かを決められない。snapshot が自端末と同じ地点で同じ synced なら、自端末は健全で、何もしない。違えば snapshot restore する | `src/core/create-synqux.ts` (`takeRivalCheck`)、再現テスト: `src/core/recovery.test.ts` |
+| 敗者を先に適用した端末に gap が出ない分岐。敗者が再裁定されないまま直近適用窓から外れると、seq は進まず sync health は `ok` のままになる | 適用済みの seq に未適用の裁定が残る状態を「解決しない衝突」として記録する。`stallAfterMs` を超えて残るか、窓から外れたら、snapshot で照合する。裁定印ではどちらが正史かを決められない。snapshot が自端末と同じ地点で同じ synced なら、自端末は健全で、何もしない。違えば snapshot restore する | `src/core/create-synqux.ts` (`takeRivalCheck`)、再現テスト: `src/core/recovery.test.ts` / `src/core/host-partition.test.ts` (遮断からの復帰で書き込みの結果が先に届く順序。snapshot の間引きの有無で結果は変わらない) |
 | respondRequest の失敗 / ack 喪失・saveSnapshot の失敗 | response 封筒を裁定時に凍結し ack まで同一内容を再送。snapshot 失敗は log のみで prune をスキップし、確定済み response を上書きしない (ADR-0010) | `src/core/create-synqux.ts` (`spawnHostFork`)、再現テスト: `src/core/host-adjudication.test.ts` |
 | 適用が遅れた端末 (裁定 changed が未着) の host 昇格による確定済み response の上書き・使用済み seq の再発行 | `respondRequest` を観測済み response との CAS (契約 18) にして置換を storage で拒否し、棄却時は返された現在値で追いつく (read-back)。昇格した host は耐久化済み水位に追いつくまで裁定しない (catch-up barrier)。水位は sync health の gap 証拠にも数える (ADR-0029) | `src/core/create-synqux.ts` (`spawnHostFork` / health) / transport adapter、再現テスト: `src/core/automations.test.ts` (多段依存チェーン) / `src/core/host-adjudication.test.ts` |
 | 旧 host の遅延 saveSnapshot による保存済み snapshot の巻き戻し | `(ballot, appliedSeq)` 辞書順 fence の条件付き書き込みで棄却し、fenced-out 時は prune もスキップ (ADR-0011) | `src/core/create-synqux.ts` / transport adapter、再現テスト: `src/core/snapshot-fencing.test.ts` |
@@ -170,10 +170,16 @@ tutorial は instance の `synqux.unsubscribe()` で現在の購読を破棄し�
 
 ### 既知トレードオフ (仕様として明文化)
 
-- **dual-host 窓の一時分岐**: presence 遅延で 2 端末が host を自認した窓 (host は最新接続端末のため、新規参加のたびに短時間開く) で、異なる request が同一 seq を得ることがある。窓は概ね「相手 host の snapshot が耐久化される前」に狭まる (catch-up barrier は best-effort、ADR-0029)。同一 request への同時応答は先勝ちで、後手は保存済み裁定を採用する (契約 18)。正史 (host + snapshot + 封筒の seq) は常に一本道で壊れず、未適用の端末は決定的 tiebreak で同じ勝者に合意し、敗者は再裁定で救済される。ただし**勝者到着前に敗者を適用してしまった端末**は、勝者を適用する機会を失い、敗者の再裁定 seq も適用済み扱いで破棄して stall する。この端末が host に昇格すると直列裁定ゲートにより群全体の裁定も止まる。sync health の snapshot restore は ordering を正史で完全置換して裁定済み envelope を再評価するため、再裁定 seq が restore snapshot より先にある場合も正史へ追いつき、群の裁定を再開する (再現: `src/core/recovery.test.ts`)
+- **dual-host 窓の一時分岐**: presence 遅延で 2 端末が host を自認した窓 (host は最新接続端末のため、新規参加のたびに短時間開く) で、異なる request が同一 seq を得ることがある。窓は概ね「相手 host の snapshot が耐久化される前」に狭まる (catch-up barrier は best-effort、ADR-0029)。同一 request への同時応答は先勝ちで、後手は保存済み裁定を採用する (契約 18)。正史 (host + snapshot + 封筒の seq) は一本道で壊れず (封筒の seq は「旧 host による正史の裁定の上書き」の項が例外)、未適用の端末は決定的 tiebreak で同じ勝者に合意し、敗者は再裁定で救済される。ただし**勝者到着前に敗者を適用してしまった端末**は、勝者を適用する機会を失い、敗者の再裁定 seq も適用済み扱いで破棄して stall する。この端末が host に昇格すると直列裁定ゲートにより群全体の裁定も止まる。sync health の snapshot restore は ordering を正史で完全置換して裁定済み envelope を再評価するため、再裁定 seq が restore snapshot より先にある場合も正史へ追いつき、群の裁定を再開する (再現: `src/core/recovery.test.ts`)
 - **敗者救済の範囲は直近適用窓 (200 件) まで**: 窓より古い敗者は正史との区別記録がなく、適用済み扱いで破棄される (v1 は敗者救済ゼロだったため純増の改善)
 - **snapshot 間引きの代償** (ADR-0030): `snapshot.throttleMs` を有効にすると、`fire: 'persisted'` の listener は window 分遅れて発火し (drop 上限 30s の半分未満に制限)、dual-host 窓は耐久化の遅れぶん伸びる。復帰時の再適用量も増えるが、retention は snapshot の ack 後にしか prune しないため復元不能にはならない。既定で間引かないのはこのため
 - **gap が出ない分岐の検知は、衝突の裁定が直近適用窓の内側で届くことに依存する**: 敗者を先に適用した端末は、同じ seq の正史の裁定を窓の内側で受け取って初めて衝突を記録する。窓の外で初めて届いた裁定は、記録せずに捨てる。snapshot が自端末より古い間は判定できないので、`stallAfterMs` の間隔で 3 回まで試し直す。それでも判定できない分岐は、次の restore まで残る
+- **旧 host による正史の裁定の上書き**: 通信の遮断から復帰した旧 host は、降格を知る前に、正史の裁定を敗者と判定して裁定し直すことがある。条件は、旧 host の書き込みの結果が、溜まった配送より先に届くことである。防がない。理由: 端末の側の確認は、確かめてから書くまでに状況が変わる。storage の側で host を判定するには、サーバーを持たない方式を越える変更が要る
+    - 保存された封筒は、正史の seq が欠け、同じ seq が 2 つ残る。封筒の seq は、この窓では適用順の正にならない。**収束先を決めるのは snapshot である**
+    - 正史の snapshot が保存済みなら、全端末が正史へ収束する。旧 host は sync health の回復で戻り、後から参加した端末は初回購読の完了時点で正史にいる
+    - 正史の snapshot が遅れていると、旧 host の分岐した state が先に snapshot として保存される。保存は「今より先の地点」だけを条件にするためである。旧 host と、その snapshot から始めた端末は、`unrecoverable` になる。正史の端末は巻き戻らない
+    - `unrecoverable` の端末は、正史の snapshot が保存された後のリロードで収束する。それより前のリロードは、同じ結果を繰り返す。snapshot の間引きと host の上りの遅れは、この窓を広げる
+    - 再現テスト: `src/core/host-partition.test.ts`
 - **回復不能な seq gap はリロードが必要**: 配送欠落は requests 再購読、dual-host 早期適用は snapshot restore で自動回復する (ADR-0004)。各段階は 1 gap エピソードにつき 1 回だけで、snapshot が無い・自端末以下など 1 巡で戻れない場合は `unrecoverable` となる。この場合だけ consumer がリロードを案内する。遅着で gap が自然解消すれば `unrecoverable` からも `ok` へ戻る
 
 NOTE: `markApplied` を dispatch **前**へ前倒しする案は不可 (dispatch 失敗時にその seq が永久欠番となり全端末が停止する)。dispatch 直後 (同期) に行うのが正しい位置 — これにより「entity は消えたが appliedSeq が進んでいない」観測窓も消える。①′の処理中ガードは seq 待機ループの途中で立ててはいけない (待機中に fork が死ぬと誰もその request を処理できなくなる)。
@@ -219,6 +225,7 @@ requests / game state の export があれば、端末ログなしで大半を�
 2. **まず requestedBy / responsedBy を見る**: 誰が操作し、誰が host だったか。複数プレイヤー交錯説・host migration の有無はここで数分で判定できる。`requested` と `responsed` (いずれも serverNow 基準、ADR-0008) の差で「依頼から裁定までの遅延」も export だけで確認できる。ただしこの `responsed` は host 側の裁定時刻で、**socket の待ちを含まない**。反映遅延の調査は次の inspections を使う
 3. **封筒の `seq` を実適用順の正として使う**: push id 順や export の並びは信頼しない。seq 順で action を replay し、最終 state と一致するか確認する (一致すれば「記録された action が記録された順に 1 回ずつ適用された」ことが確定する)
 4. **異常データの照合**: 同一 seq の複数 request (→dual-host 窓。ballot/responsedBy で勝者を判定)、responsedBy が無い request (→host 不在で滞留)、`result.type` を確認する
+    - seq の欠けと、同じ seq の重なりが同時にあれば、旧 host が正史の裁定を上書きした可能性を調べる (既知トレードオフの同名の項)。同じ seq の 2 件の `responsedBy` と、その前後の host の交代を見る。このときは封筒の seq を適用順の正にしない。snapshot (`games/{gameId}`) を正とするが、正史の snapshot が遅れている間は、旧 host の分岐した state が保存されていることがある。fence の地点が封筒の最大 seq に届いているかを確かめる
 5. **ユーザ報告と突き合わせる**: UI は controlled で楽観更新なしのため、「画面に見えていた state」=「その端末の同期済み state」。request の payload は「ユーザが物理的に操作した対象」そのものなので、操作列から意図を復元できる
 
 ### 反映遅延の調査: inspections の読み方 (ADR-0030)
