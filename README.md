@@ -636,7 +636,7 @@ export const scenesSlice = createLocalSlice({
 
 ### Test your consumer (`synqux/testing`)
 
-- `createMemoryHub()` — a deterministic in-memory transport hub with fault injection (duplicate / delay / drop / subscription cutoff), for simulation tests of your slices and flows.
+- `createMemoryHub()` — a deterministic in-memory transport hub with fault injection (duplicate / delay / drop / subscription cutoff / network partition), for simulation tests of your slices and flows.
 - `assertActionIdempotency()` — an action repeat-contract harness with explicit mode declarations: `'idempotent'` for set-style actions, `'rejects-repeat'` for execute-once actions, `'repeatable'` to explicitly exempt intentionally repeatable ones (generic dispatcher actions whose behavior depends on the payload belong here — guard behaviors are covered by ordinary scenario tests, and operations that must run exactly once get a dedicated action whose reducer validation rejects repeats). The second application regenerates `hash` / `dispatched` to faithfully reproduce "same intent, different request" (ADR-0007 Amendment).
 - `createTestRootState(locals, synqux?)` — builds a root-state fixture with the reserved `state.synqux` slice filled in, for locals reducer / selector tests.
 - Action design guidelines and the sync-debugging playbook are in [SPEC.md](./SPEC.md).
@@ -728,7 +728,7 @@ This is the only export — reading is done by passing the core selectors (`sele
 
 | export | description |
 | --- | --- |
-| `createMemoryHub()` | Deterministic in-memory transport hub with fault injection (duplicate / delay / drop / subscription cutoff), for consumer simulation tests |
+| `createMemoryHub()` | Deterministic in-memory transport hub with fault injection (duplicate / delay / drop / subscription cutoff / network partition), for consumer simulation tests |
 | `assertActionIdempotency(...)` / `verifyActionIdempotency(...)` | Action idempotency harness with mode declarations (`idempotent` / `rejects-repeat` / `repeatable`) — assert / report variants |
 | `createTestRootState(locals, synqux?)` | Root-state fixture builder with the reserved `state.synqux` slice pre-filled |
 | `MemoryHub` / `FaultTarget` / `IdempotencyReport` | Types for the above |
