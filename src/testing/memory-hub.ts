@@ -56,9 +56,15 @@ export type MemoryHub = {
      * pushRequest だけは、自端末の購読へ added をすぐ流す (実 SDK の local echo)。
      * serverNow は止めない (実 adapter は手元の offset で答える)。
      * heal() は、保留した書き込みを呼び出し順で着地させる。
-     * 端末は、溜めた配送、着地した書き込みの配送、書き込みの結果の順に受け取る
+     * 端末は、溜めた配送、着地した書き込みの配送、書き込みの結果の順に受け取る。
+     * これが healOrder の既定値 'deliveries-first' である。
+     * 'results-first' は、遮断した端末への配送だけを、書き込みの結果の後へ回す。
+     * 理由: 再接続をまたぐ順序は保証されない。core は入れ替わりを前提にする
      */
-    partition(peerId: Peer['id']): { heal(): void }
+    partition(
+      peerId: Peer['id'],
+      options?: { healOrder?: 'deliveries-first' | 'results-first' },
+    ): { heal(): void }
   }
 
   /** テストの assert 用の覗き窓。返り値はすべて deep copy */
@@ -219,12 +225,15 @@ export function createMemoryHub(): MemoryHub {
   const snapshotHolds = new Map<Peer['id'], SnapshotHold>()
   const fenceSubscribers: FenceSubscriber[] = []
   const partitions = new Map<Peer['id'], Partition>()
+  // healOrder 'results-first' の復帰中に、書き込みの結果より後へ回す配送
+  const heldDeliveries = new Map<Peer['id'], Array<() => void>>()
 
-  /** 遮断中の端末への配送は溜め、そうでなければすぐ実行する */
+  /** 遮断中と復帰中の端末への配送は溜め、そうでなければすぐ実行する */
   const deliverTo = (peerId: Peer['id'], deliver: () => void): void => {
-    const partition = partitions.get(peerId)
-    if (partition !== undefined) {
-      partition.deliveries.push(deliver)
+    const pending =
+      partitions.get(peerId)?.deliveries ?? heldDeliveries.get(peerId)
+    if (pending !== undefined) {
+      pending.push(deliver)
       return
     }
     deliver()
@@ -1055,9 +1064,16 @@ export function createMemoryHub(): MemoryHub {
         }
       },
 
-      partition(peerId) {
+      partition(peerId, options) {
         const partition = partitions.get(peerId) ?? createPartition()
         partitions.set(peerId, partition)
+        const resultsFirst = options?.healOrder === 'results-first'
+        // 復帰中の配送が残っていれば引き継ぐ。再遮断をすり抜けさせない
+        const held = heldDeliveries.get(peerId)
+        if (held !== undefined) {
+          heldDeliveries.delete(peerId)
+          partition.deliveries = held.concat(partition.deliveries)
+        }
 
         return {
           heal() {
@@ -1066,14 +1082,35 @@ export function createMemoryHub(): MemoryHub {
             }
             partitions.delete(peerId)
 
-            // 溜めた配送を購読の queue へ先に積み、その後ろへ書き込みの配送を積む
-            for (const deliver of partition.deliveries) {
-              deliver()
-            }
             // プロセス死した端末の未送信の書き込みは、サーバーに届かない
             const alive = [...groups.values()].some((group) =>
               group.peers.some((peer) => peer.id === peerId),
             )
+            if (resultsFirst && alive) {
+              // 書き込みを着地させて結果を返し、配送は次の task まで溜める。
+              // 着地した書き込みの配送は、溜めた配送の後ろへ積む
+              heldDeliveries.set(peerId, partition.deliveries)
+              for (const land of partition.writes) {
+                land()
+              }
+              partition.markDrained()
+              setTimeout(() => {
+                // 再遮断が配送を引き継いでいたら、何もしない
+                if (heldDeliveries.get(peerId) !== partition.deliveries) {
+                  return
+                }
+                heldDeliveries.delete(peerId)
+                for (const deliver of partition.deliveries) {
+                  deliver()
+                }
+              }, 0)
+              return
+            }
+
+            // 溜めた配送を購読の queue へ先に積み、その後ろへ書き込みの配送を積む
+            for (const deliver of partition.deliveries) {
+              deliver()
+            }
             if (!alive) {
               return
             }

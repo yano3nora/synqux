@@ -692,6 +692,71 @@ describe('createMemoryHub', () => {
     expect(events.at(-1)).toBe(`added:${bId}`)
   })
 
+  it("faults.partition: healOrder 'results-first' は、書き込みの結果を溜めた配送より先に返す", async () => {
+    const { hub, a, b, aId, bId } = await connectTwo()
+    const events: string[] = []
+    a.subscribeRequests(
+      {},
+      {
+        onAdded: (request) => events.push(`added:${request.requestedBy}`),
+        onChanged: (request) =>
+          events.push(`changed:${String(request.responsedBy)}`),
+      },
+    )
+    await flushDeliveries()
+
+    const partition = hub.faults.partition(aId, { healOrder: 'results-first' })
+    const { id: fromB } = await b.pushRequest(
+      createEnvelope({ requestedBy: bId }),
+    )
+    const responded = a.respondRequest(
+      fromB,
+      { ballot: 1, seq: 1, responsedBy: aId, responsed: 1, result: null },
+      null,
+    )
+    void responded.then(() => events.push('respond-ack'))
+    await flushDeliveries()
+    expect(events).toEqual([])
+
+    partition.heal()
+    await flushDeliveries()
+
+    await expect(responded).resolves.toEqual({ committed: true })
+    expect(events).toEqual(['respond-ack', `added:${bId}`, `changed:${aId}`])
+  })
+
+  it("faults.partition: healOrder 'results-first' の復帰中に再遮断しても、溜めた配送は順序を保って届く", async () => {
+    const { hub, a, b, aId, bId } = await connectTwo()
+    const events: string[] = []
+    a.subscribeRequests(
+      {},
+      {
+        onAdded: (request) => {
+          events.push(`added:${request.id}`)
+        },
+        onChanged: () => undefined,
+      },
+    )
+    await flushDeliveries()
+
+    const first = hub.faults.partition(aId, { healOrder: 'results-first' })
+    const { id: one } = await b.pushRequest(
+      createEnvelope({ requestedBy: bId }),
+    )
+    first.heal()
+    // 溜めた配送が流れる前に、もう一度遮断する
+    const second = hub.faults.partition(aId)
+    const { id: two } = await b.pushRequest(
+      createEnvelope({ requestedBy: bId }),
+    )
+    await flushDeliveries()
+    expect(events).toEqual([])
+
+    second.heal()
+    await flushDeliveries()
+    expect(events).toEqual([`added:${one}`, `added:${two}`])
+  })
+
   it('faults.partition: heal の直後の書き込みは、保留した書き込みを追い越さない', async () => {
     const { hub, a, aId } = await connectTwo()
     const partition = hub.faults.partition(aId)
