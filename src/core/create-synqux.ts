@@ -71,6 +71,8 @@ const WAKE_FALLBACK_MS = 1000
 
 /** gap の継続時間を評価する heartbeat 間隔。correctness には使わない */
 const HEALTH_CHECK_INTERVAL_MS = 1000
+/** 解決しない衝突を snapshot で照合する回数。判定できないまま超えたら諦める */
+const RIVAL_CHECK_LIMIT = 3
 /** host の slow 判定が見る ackMs の窓。これより古い値は判定から外す */
 const SLOW_WINDOW_MS = 10_000
 
@@ -138,6 +140,21 @@ type SessionSyncState = {
    * に前 group の進行を fence 追い越しと誤認して書き込む事故を防ぐ
    */
   observedSyncEvidence: boolean
+
+  /**
+   * 解決していない衝突。適用済みの seq に、未適用の裁定が直近適用窓の内側で
+   * 残っている request の id と、次に照合する端末時刻、照合を試した回数。
+   * 通常は敗者で、host の再裁定で解決する。自分が敗者を先に適用していた場合は
+   * 再裁定が起きず、解決しない。どちらかは裁定印では決められないので、
+   * health が snapshot で照合する
+   */
+  unresolvedRivals: Map<
+    RequestEnvelope['id'],
+    { nextCheckAt: number; attempts: number }
+  >
+
+  /** snapshot で照合済みの衝突。同じ裁定で照合を繰り返さない */
+  checkedRivals: Set<RequestEnvelope['id']>
 
   /**
    * 永続化水位 (ADR-0021 Decision 3): 「(ballot, appliedSeq) がここまでの snapshot
@@ -215,6 +232,8 @@ const createSessionSyncState = (): SessionSyncState => ({
   replayDeliveredIds: new Set(),
   barrierPassed: false,
   observedSyncEvidence: false,
+  unresolvedRivals: new Map(),
+  checkedRivals: new Set(),
   persistedWatermark: { ballot: 0, appliedSeq: 0 },
   maxPersistedAppliedSeq: 0,
   hostWatermarkRefreshed: false,
@@ -2281,7 +2300,19 @@ export const createSynqux = <
 
           if (ordering.isStale(seq)) {
             // 正史なら isApplied で break 済み → ここに来るのは dual-host 窓の
-            // 敗者。host の再裁定 (新しい seq) を待つ
+            // 敗者。host の再裁定 (新しい seq) を待つ。自分が敗者を先に適用して
+            // いた場合は再裁定が来ないので、health が snapshot で照合する
+            const rivals = session?.syncState
+            if (
+              rivals !== undefined &&
+              !rivals.checkedRivals.has(id) &&
+              !rivals.unresolvedRivals.has(id)
+            ) {
+              rivals.unresolvedRivals.set(id, {
+                nextCheckAt: Date.now() + stallAfterMs,
+                attempts: 0,
+              })
+            }
             await waker.wait(WAKE_FALLBACK_MS)
             continue
           }
@@ -3117,6 +3148,37 @@ export const createSynqux = <
     const gapTargetSeq = (): number =>
       Math.max(ordering.maxSeenSeq(), syncState.maxPersistedAppliedSeq)
 
+    /**
+     * snapshot の正史で ordering と synced を置換し、未適用の裁定を再評価する。
+     * restore と dispatch は await を挟まない同期ブロックにし、待機 fork の
+     * 適用と restore が中途半端な ordering/state の組を観測しないようにする
+     */
+    const applySnapshot = (
+      envelope: ReturnType<typeof parseSnapshotPayload>,
+    ): void => {
+      ordering.restore(envelope.ordering)
+      subscriptionSession.syncState.expectedSyncedByRequest.clear()
+      store.dispatch(
+        synquxRestored({
+          synced: clearRestoredResult(envelope.synced),
+        }),
+      )
+      waker.notify()
+
+      // 再裁定 envelope を isApplied 残留で破棄した fork は break 済みで
+      // 死んでいる。resubscribe (stage a) は restore (stage b) より前に
+      // 走るため、restore で purge しても再処理する主体がいない。
+      // 二重 fork は isApplied / isProcessing / entity 消滅 / tiebreak の
+      // 既存ガードが吸収するため、未適用の裁定済み entity を再評価する。
+      for (const request of Object.values(
+        store.getState().synqux.requests.entities,
+      )) {
+        if (request.seq !== undefined && !ordering.isApplied(request.id)) {
+          store.dispatch(synquxActions.requestChanged({ request }))
+        }
+      }
+    }
+
     const restoreFromLatestSnapshot = async (): Promise<void> => {
       recoveryInFlight = true
       const appliedBeforeLoad = ordering.appliedSeq()
@@ -3125,7 +3187,7 @@ export const createSynqux = <
         const latestPayload = await transport.loadSnapshot(groupId)
 
         // load 中に unsubscribe されたセッションへ state を dispatch しない。
-        if (session !== subscriptionSession) {
+        if (torndown || session !== subscriptionSession) {
           return
         }
 
@@ -3157,32 +3219,7 @@ export const createSynqux = <
           // dual-host 早期適用の同 seq 分岐を正史へ引き戻す唯一の手段であり、
           // 健全端末に対しては冪等な restore になる。
           if (envelope.ordering.appliedSeq >= applied) {
-            // restore と dispatch は await を挟まない同期ブロックにし、待機 fork の
-            // 適用と restore が中途半端な ordering/state の組を観測しないようにする。
-            ordering.restore(envelope.ordering)
-            subscriptionSession.syncState.expectedSyncedByRequest.clear()
-            store.dispatch(
-              synquxRestored({
-                synced: clearRestoredResult(envelope.synced),
-              }),
-            )
-            waker.notify()
-
-            // 再裁定 envelope を isApplied 残留で破棄した fork は break 済みで
-            // 死んでいる。resubscribe (stage a) は restore (stage b) より前に
-            // 走るため、restore で purge しても再処理する主体がいない。
-            // 二重 fork は isApplied / isProcessing / entity 消滅 / tiebreak の
-            // 既存ガードが吸収するため、未適用の裁定済み entity を再評価する。
-            for (const request of Object.values(
-              store.getState().synqux.requests.entities,
-            )) {
-              if (
-                request.seq !== undefined &&
-                !ordering.isApplied(request.id)
-              ) {
-                store.dispatch(synquxActions.requestChanged({ request }))
-              }
-            }
+            applySnapshot(envelope)
           }
         }
 
@@ -3190,6 +3227,118 @@ export const createSynqux = <
         stageStartedAt = Date.now()
       } finally {
         recoveryInFlight = false
+      }
+    }
+
+    /**
+     * 解決しない衝突のうち、いま snapshot で照合するものを返す。
+     * - 衝突が stallAfterMs を超えて残った
+     * - 衝突が解決しないまま直近適用窓から外れた。後からは判定できない
+     * 試した衝突は、次の照合を stallAfterMs の後へ送る
+     */
+    const takeDueRivals = (now: number): RequestEnvelope['id'][] => {
+      const { unresolvedRivals } = syncState
+      const entities = store.getState().synqux.requests.entities
+      const due: RequestEnvelope['id'][] = []
+
+      for (const [id, rival] of unresolvedRivals) {
+        const seq = entities[id]?.seq
+        if (
+          seq === undefined ||
+          ordering.isApplied(id) ||
+          !ordering.isStale(seq)
+        ) {
+          // 適用、再裁定、破棄のどれかで解決した
+          unresolvedRivals.delete(id)
+          continue
+        }
+        if (
+          now >= rival.nextCheckAt ||
+          (rival.attempts === 0 && ordering.isBeyondWindow(seq))
+        ) {
+          rival.attempts += 1
+          rival.nextCheckAt = now + stallAfterMs
+          due.push(id)
+        }
+      }
+
+      return due
+    }
+
+    /**
+     * 解決しない衝突を、snapshot で照合する。裁定印ではどちらが正史かを
+     * 決められない。snapshot が自端末と同じ地点で同じ synced なら、自端末は
+     * 健全で、衝突は敗者である。違えば、自端末が敗者を先に適用しているので
+     * restore する。snapshot が自端末より古い間は判定できないので、試し直す
+     */
+    let rivalCheckInFlight = false
+    const checkRivalsAgainstSnapshot = async (
+      ids: RequestEnvelope['id'][],
+    ): Promise<void> => {
+      rivalCheckInFlight = true
+      const { unresolvedRivals, checkedRivals } = syncState
+      const settle = (): void => {
+        for (const id of ids) {
+          unresolvedRivals.delete(id)
+          checkedRivals.add(id)
+        }
+      }
+
+      try {
+        const latestPayload = await transport.loadSnapshot(groupId)
+        if (torndown || session !== subscriptionSession) {
+          return
+        }
+
+        const envelope = latestPayload
+          ? parseSnapshotPayload(latestPayload)
+          : null
+        const applied = ordering.appliedSeq()
+
+        // 判定できない: snapshot が無いか古い、gap の回復が動いている、自分の
+        // 裁定が ack 待ちである。ack 待ちの裁定は、置換の前の state を snapshot へ
+        // 保存してしまう
+        if (
+          envelope === null ||
+          envelope.ordering.appliedSeq < applied ||
+          gapTargetSeq() > applied ||
+          recoveryInFlight ||
+          ordering.hasPendingIssue()
+        ) {
+          for (const id of ids) {
+            if (
+              (unresolvedRivals.get(id)?.attempts ?? 0) >= RIVAL_CHECK_LIMIT
+            ) {
+              unresolvedRivals.delete(id)
+              checkedRivals.add(id)
+            }
+          }
+          return
+        }
+
+        updatePersistedWatermark(subscriptionSession.syncState, {
+          ballot: envelope.ordering.ballot,
+          appliedSeq: envelope.ordering.appliedSeq,
+        })
+
+        // 健全な端末の state は置換しない。置換は result を消す
+        const healthy =
+          envelope.ordering.appliedSeq === applied &&
+          canonicalStringify(clearRestoredResult(envelope.synced)) ===
+            canonicalStringify(
+              clearRestoredResult(config.selectSynced(store.getState())),
+            )
+        if (!healthy) {
+          applySnapshot(envelope)
+          // 置換で、ほかの衝突の判定も済んだ
+          for (const id of unresolvedRivals.keys()) {
+            checkedRivals.add(id)
+          }
+          unresolvedRivals.clear()
+        }
+        settle()
+      } finally {
+        rivalCheckInFlight = false
       }
     }
 
@@ -3263,6 +3412,14 @@ export const createSynqux = <
       const maxSeen = gapTargetSeq()
       const now = Date.now()
 
+      // gap がある間は、下の回復が同じ restore まで進むので任せる
+      if (maxSeen <= applied && !recoveryInFlight && !rivalCheckInFlight) {
+        const dueRivals = takeDueRivals(now)
+        if (dueRivals.length > 0) {
+          void checkRivalsAgainstSnapshot(dueRivals).catch(console.error)
+        }
+      }
+
       if (applied > lastAppliedSeq || maxSeen <= applied) {
         gapStartedAt = null
         resetRecovery()
@@ -3309,6 +3466,7 @@ export const createSynqux = <
       if (
         recoveryStage === 'resubscribed' &&
         !recoveryInFlight &&
+        !rivalCheckInFlight &&
         stageStartedAt !== null &&
         now - stageStartedAt >= stallAfterMs
       ) {
