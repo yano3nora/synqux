@@ -3,7 +3,7 @@
  *
  * 同期の仕様と公開 API の境界は SPEC.md、設計の決定は ADR label の issue を参照。
  */
-export const SYNQUX_VERSION = '0.23.0'
+export const SYNQUX_VERSION = '0.24.0'
 
 // 共有語彙 (契約型)
 export * from './core/types.js'
