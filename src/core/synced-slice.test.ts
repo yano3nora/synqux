@@ -233,7 +233,7 @@ describe('createSyncedSlice validate / mutate 記法 (ADR-0031)', () => {
       add: {
         validate: (state, payload: number, meta) => {
           if (state.count + payload > 10) return 'over'
-          // 時刻の条件は meta があるときだけ評価する (SPEC-0001 ガイドライン)
+          // 時刻の条件は meta があるときだけ評価する (SPEC.md 設計ガイドライン)
           if (meta && meta.dispatched < 100)
             return { message: { text: 'early' } }
           return null

@@ -10,7 +10,7 @@ import {
 } from './test-fixtures.js'
 
 /**
- * replaceRules (TASK-260905): instance と session を生かしたまま automations /
+ * replaceRules: instance と session を生かしたまま automations /
  * listeners を差し替える口 (dev の HMR 用)
  */
 

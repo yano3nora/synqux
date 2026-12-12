@@ -123,7 +123,7 @@ export const verifyActionIdempotency = <
 /**
  * CI 組込み用の action repeat contract 検査。
  *
- * - idempotent: set 型。2 回目で domain state が変わらないことを検査する
+ * - idempotent: set 型。2 回目で domain state が変わらないことを検査する。mode を省略するとこれになる
  * - rejects-repeat: execute-once 型。初回受理・domain 不変・2 回目拒否を検査する
  * - repeatable: 無限実行型の明示的な検査除外 (no-op)
  *

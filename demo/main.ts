@@ -79,7 +79,7 @@ const synqux = createSynqux({
     : [],
 })
 
-// Measurement rig for TASK-260812 Phase A-2 (enable with `?rig=1`). Place the
+// Measurement rig for ADR-0016 (enable with `?rig=1`). Place the
 // middleware before synqux to record transport-driven internal actions per tab.
 const rig = createRig(params)
 

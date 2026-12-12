@@ -4,7 +4,7 @@
 ## Overview
 - synqux は Redux (Redux Toolkit) アプリに「クライアントホスト型のリアルタイム端末間同期」を後付けする npm ライブラリ (MIT 公開)
 - client の action を「host への request」に変換し、host が reducer の試し実行で成否判定、全端末が host の決めた順序で action を適用することで同期を成立させる
-- 由来は 5 年運用された社内ブラウザゲームテンプレートの同期基盤。**仕様の正は `docs/SPEC-0001-requests-sync.md`**（仕組み・不変条件・既知の問題・設計ガイドラインを含む）
+- 由来は 5 年運用された社内ブラウザゲームテンプレートの同期基盤。**仕様の正は `SPEC.md`**（用語・仕組み・不変条件・既知の問題・設計ガイドライン・公開 API の境界を含む）。同期に関わる判断の前に読む
 - 移植元 repo (参照実装 + Phase 0 characterization tests) は社内 repo のため、パス等の具体情報は git 管理外の `CLAUDE.local.md` を参照
     - characterization tests のシナリオ（Phase 1 はこれを新 API 向けに書き直したものを仕様とする）と Phase 0 の記録も移植元側にある
 - 第一の消費者は社内ゲーム repo 群。firebase realtime database を最初の transport とするが、core は特定インフラに依存しない
@@ -23,7 +23,7 @@
 - **`src/core/`**: transport 非依存の同期ステートマシン（request/response、host 採番 seq による線形化、host 判定、snapshot/restore）
 - **`src/firebase/`**: transport adapter 実装（当面は firebase のみ。subpath export `synqux/firebase`）
 - **`src/testing/`**: 公開 API の一部として提供するテストユーティリティ（in-memory transport、重複/遅延/ドロップ注入、action 冪等性ハーネス）
-- **`src/react/`**: ゲーム開発者層の読み取り hooks（subpath export `synqux/react`）
+- **`src/react/`**: react consumer の購読開始 hook（subpath export `synqux/react`）
 - **`demo/`**: firebase emulator での手動確認用 demo（npm 配布・build 対象外。型検査のみ `npm test` に含む）
 - **型**: consumer の State / Action は generics で受ける。ライブラリ都合で `any` / `string` へ widen しない。境界でやむを得ない場合も「比較点・代入点だけを dirty にする」こと
 
@@ -31,30 +31,23 @@
 - **Secrets**: 企業名・製品名・機密情報などがあった場合、コード上に残らないように汎用・一般名称に差し替えること。
 - **Commit**: `git commit` は基本的には人間判断で行うため、指示されたとき以外はコミットせず人間に判断を委ねること。
 - **Push / Publish**: `github push` や `npm publish` など、外部へ公開・配布する操作は Agent が実行しない。人間が判断して実行する。
-- **Testing**: タスクを完了とする前に、必ず以下を実施
-    - `npm run fix` を実行して lint, format を整えること
-    - `npm test` を実行して変更の妥当性を検証すること
+- **Workflow**: 実装作業は `kickoff` skill で始め、`wrapup` skill で終える。作業中に見つけた別件は `issueit` skill で issue にする。画面での確認と記録は `qa-report` skill で行う。
+    - 設計の判断が無い小さい変更は、issue を省いてよい。`wrapup` は省かない。
+    - skill が無い環境では、https://github.com/yano3nora/skills の `install.sh` で入れる。
+- **Testing**: 作業の完了を報告する前に、次の 3 段を実行する。実行しなかった段は、理由を付けて未検証と報告する。
+    - 静的解析: `npm run fix` で lint と format を整える。型検査は `npm test` に含む
+    - ビルドと単体テスト: `npm test` と `npm run build`
         - 同期挙動のテストは in-memory transport による決定的 simulation test を第一級とする。firebase emulator 依存のテストを増やさない
         - 分散制御のバグ修正は「そのバグを再現するテスト」を先に書いてから直す
+    - 動的確認: `npm run demo:emulator` と `npm run demo` を起動し、`http://localhost:5173/` を複数タブで開く。手順は `demo/README.md`
 - **Documentation**:
-    - 未着手・保留・トリガー待ちのタスクは `docs/BACKLOG.md` に集約し、同ファイルの運用ルールに従う
-    - 技術的な意思決定や検討は `docs/ADR-XXXX-*.md` に記録し、大きな変更の前には既存 ADR を確認する
-    - 設計・仕様の検討・決定事項は `docs/SPEC-XXXX-*.md` に記録する
-    - 原則、全開発タスクが適切な粒度で `docs/TASK-YYMMDD-*.md` に残るようにする
-        - 同期の仕組み・不変条件を変えたら `docs/SPEC-0001-requests-sync.md` を必ず更新する
-    - 画像などは `docs/assets/` へ配置してリンクする
-- **Versioning**: semver を厳守する。変更履歴は release 時に GitHub Release (`gh --generate-notes`) が commit / PR から自動生成する (手書き CHANGELOG は持たない)。消費者 repo は「テンプレは ^latest 追従、出荷済みプロジェクトは exact pin」で運用される前提。release 手順は README > Publishment を参照
-
-## Domains
-- `request`
-    - client の action を host へ判定依頼するための封筒。`requestedBy` / `result` と、裁定後は `(ballot, seq)` を持つ
-- `response`
-    - host による request への裁定。受理なら全端末が action を適用、拒否なら `result` の通知のみ
-- `host`
-    - 同期グループの単一権威。接続端末プールから決定的に導出され、離脱時は自動で移譲される (host migration)
-- `seq` / `ballot`
-    - host が裁定時に採番する適用順連番と、裁定の試行ごとに進む番号 (fencing)。ballot は host の任期の番号ではなく、host が替わらなくても進む。host の交代は `responsedBy` の変化で読む。封筒に焼かれた seq が「実際に適用された順序」の ground truth であり、「appliedSeq + 1 を適用する」線形化の基盤 (ADR-0002)
-- `snapshot`
-    - host が永続化する同期対象 state の全量コピー。途中参加・リロード時の restore 起点
-- `transport`
-    - 同期インフラの抽象。request の push / 変更購読 / snapshot 永続化を提供する
+    - 正本は、コード、テストなどの決定的なハーネス、最小のコメントとする。
+    - 同期のドメインは `SPEC.md` に書ききる。同期の仕組み・不変条件・公開 API の境界を変えたら、同じ PR で直す。
+    - 技術的なアーキテクチャと作業の進め方は、このファイルに書く。
+    - 計画と設計の決定は GitHub issue に書く。決定を含む issue には `ADR` label を付ける。
+        - コードと `SPEC.md` の `ADR-NNNN` は、issue の題の番号である。`gh issue list --label ADR --state all --search "ADR-0002"` で引く。
+        - 新しい決定には `ADR-NNNN` の番号を付けない。issue の番号で参照する。
+    - 大きな変更の前に、`ADR` label の issue を close 済みも含めて検索する。
+    - 作業の結果と、リリース後に閉じる項目は PR 本文に書く。PR を作らない作業の結果は、issue のコメントに書く。
+    - 未着手の作業は、すぐ issue にする。`docs/` に TASK・ADR・BACKLOG の文書を作らない。
+- **Versioning**: semver を厳守する。変更履歴は release 時に GitHub Release (`gh --generate-notes`) が commit / PR から自動生成する (手書き CHANGELOG は持たない)。消費者 repo は「テンプレは ^latest 追従、出荷済みプロジェクトは exact pin」で運用される前提。release 手順は README > Release を参照

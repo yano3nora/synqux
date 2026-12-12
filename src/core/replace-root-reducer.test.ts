@@ -15,7 +15,7 @@ import {
 import type { RequestEnvelope } from './types.js'
 
 /**
- * replaceRootReducer (TASK-260904): instance と store を生かしたまま判定器を
+ * replaceRootReducer: instance と store を生かしたまま判定器を
  * 差し替える口。dev の HMR で reducer module が再評価されたときに、裁定側
  * (host 試し実行) と適用側 (store) が同じ新 reducer を使うことを確認する
  */

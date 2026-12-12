@@ -145,7 +145,7 @@ describe('listeners', () => {
           : (JSON.parse(envelope.result) as Result),
     }
     // snapshot load 中 (session 確定前) の注入は適用自体を行わない — 適用は
-    // 「entity を所有する session が存在する」ことを前提とする (SPEC-0001
+    // 「entity を所有する session が存在する」ことを前提とする (SPEC.md
     // 「engine 状態の所有権」。teardown / 初期化窓での listener 誤発火の防止)
     late.store.dispatch(synquxActions.requestChanged({ request: replay }))
     await settle()
