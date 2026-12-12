@@ -108,7 +108,7 @@ type PendingPersistedEffect = {
 }
 
 /**
- * session 寿命の同期状態 (SPEC-0001「engine 状態の所有権」)。
+ * session 寿命の同期状態 (SPEC.md「engine 状態の所有権」)。
  *
  * SubscriptionSession が所有し、session の破棄と同時に不可達になる — instance に
  * 置いて手動リセットする方式は「リセット振り付けの書き忘れ」という同型バグを
@@ -385,7 +385,8 @@ export type CreateSynquxConfig<
    * action type から validate 記法の validate を引く (ADR-0031 Decision 4)。
    * 定義の配線フェーズが registry から渡す。automations は発行前にこれを評価し、
    * 拒否される request を transport に流さない。裁定は従来どおり reducer の
-   * 試し実行のみ。primitive 方式では省略 (pre-check なし)
+   * 試し実行のみ。primitive 方式では省略 (pre-check なし)。
+   * validate が理由を返した評価は、rule の発行時刻を更新しない
    */
   validatorOf?: (type: string) => SyncedValidate<TSynced, any> | undefined
 
@@ -401,7 +402,8 @@ export type CreateSynquxConfig<
   /**
    * stall 判定のヒステリシス ms。「観測済み最大 seq が appliedSeq を超えたまま
    * appliedSeq がこの時間進まない」で stalled になる。一時遅配を誤検知しない
-   * 値にすること。端末ローカル時刻は通知用であり correctness には使わない
+   * 値にすること。端末ローカル時刻は通知用であり correctness には使わない。
+   * 既定 30_000
    */
   stallAfterMs?: number
 
@@ -434,7 +436,9 @@ export type CreateSynquxConfig<
    * 失敗すると「未接続なのに操作できるように見える」沈黙端末が残るため、
    * react consumer は必ず設定すること。手続き購読 (subscribe を直接 await する
    * 非 react consumer) がこれを設定した場合、呼び出し側の catch はログ程度に
-   * 留めて政策を二重にしない
+   * 留めて政策を二重にしない。subscribe の rollback の後に呼ぶ。callback の
+   * throw は握りつぶし、subscribe が返す元の失敗を変えない。二重購読と
+   * 解除中の subscribe の拒否では呼ばない
    */
   onSubscribeFailed?: (error: unknown) => void
 
@@ -444,7 +448,10 @@ export type CreateSynquxConfig<
    */
   onUnrecoverable?: () => void
 
-  /** host が synced state とサーバ時刻から評価する自動 dispatch rule */
+  /**
+   * host が synced state とサーバ時刻から評価する自動 dispatch rule。
+   * canRequest が false の間は発行しない
+   */
   automations?: SynquxAutomation<TSynced, TAction>[]
 
   /** 適用済み action に反応する live 配信専用 listener */
@@ -452,7 +459,10 @@ export type CreateSynquxConfig<
 
   /**
    * host が外部 I/O をして結果を synced action にする request (ADR-0032)。
-   * engine が timeout の automation と host の perform を内部で配線する
+   * engine が timeout の automation と host の perform を内部で配線する。
+   * automation は consumer の automations の後ろ、listener は consumer の
+   * listeners の前に並ぶ。rule id は `synqux/request/${key}/timeout` と
+   * `synqux/request/${key}/perform` で、consumer の rule と id の重複検査を共有する
    */
   requests?: SyncedRequest<TSynced>[]
 
@@ -461,7 +471,7 @@ export type CreateSynquxConfig<
    * lastSeenAt をサーバ時刻で更新し、他端末は staleThresholdMs を超えて沈黙した
    * host を guest へ降格して host migration を促す (background tab の freeze 等で
    * 「presence は生きているが host が沈黙する」停止の恒久対策)。false で無効化。
-   * 既定値 (30s / 180s) は TASK-260812 の実測に基づく。上書きする場合、
+   * 既定値 (30s / 180s) は ADR-0016 の実測に基づく。上書きする場合、
    * staleThresholdMs は「timer throttling 下の heartbeat 最悪間隔 (実測約 60s)」を
    * 十分上回る値にすること (throttle されているだけの機能する host を誤降格させない)
    */
@@ -479,7 +489,7 @@ export type CreateSynquxConfig<
    * snapshot が大きく裁定が頻繁な group では、host の上り socket に snapshot が
    * 積み上がり、同じ socket を通る respond まで遅れる (非 host 端末の反映遅延)。
    * throttleMs で window 内 1 回へ間引く。有効化の判断は inspections の
-   * `snapshotBytes` × 裁定レートで行う (SPEC-0001 Trouble Shooting)
+   * `snapshotBytes` × 裁定レートで行う (SPEC.md Trouble Shooting)
    */
   snapshot?: SynquxSnapshotPolicy<TAction>
 
@@ -507,7 +517,11 @@ export type SynquxHostLiveness = {
   /** host が lastSeenAt を touch する間隔 ms。既定 30_000 */
   heartbeatIntervalMs?: number
 
-  /** これを超えて heartbeat の無い host を降格する ms。既定 180_000 */
+  /**
+   * これを超えて heartbeat の無い host を降格する ms。既定 180_000。
+   * heartbeatIntervalMs の 2 倍未満は、生成時に throw する。理由: 1 回の
+   * heartbeat 欠落で降格し、dual-host 窓を無用に開く
+   */
   staleThresholdMs?: number
 }
 
@@ -521,7 +535,7 @@ export type SynquxAutomation<TSynced, TAction extends Action> = {
   /** 通常の middleware 経路へ dispatch する synced action を構築する */
   action: (synced: TSynced) => TAction
 
-  /** when が true のままの場合の再発行間隔。既定 1000ms */
+  /** when が true のままの場合の再発行間隔。既定 1000ms。正の有限数以外は生成時に throw する */
   retryMs?: number
 }
 
@@ -679,14 +693,15 @@ export type Synqux<
   replaceRootReducer: (next: Reducer<TRoot>) => void
 
   /**
-   * automations / listeners を instance を生かしたまま差し替える (dev の HMR 用、
-   * TASK-260905)。省略した側は据え置き。validation (id 重複・retryMs・mode・
+   * automations / listeners を instance を生かしたまま差し替える (dev の HMR 用)。
+   * 省略した側は据え置き。validation (id 重複・retryMs・mode・
    * scope・fire) は createSynqux と同じで、失敗は throw し何も差し替えない。
    * - automations: session が live なら engine を再起動する。rule id ごとの
    *   発行時刻は引き継ぐ (retryMs 内の再発行を避ける)。再起動直後に when を
    *   満たす rule が発行され得るのは rejects-repeat 契約 (ADR-0007) の範囲内
    * - listeners: 次の適用から新 rule 群で発火する。fire: 'persisted' で待機中の
    *   効果は捕捉済みの旧 closure が 1 回走る
+   * - requests: automations と listeners の両方の rule 群を作り直す
    * middlewares / transport は据え置き (consumer 側で full reload に落とす)。
    * method 記法なのは TSynced の variance 互換 (TSynced 省略 = never の注釈へ
    * 代入可能) を保つため — property 記法だと引数の TSynced が反変で衝突する
@@ -726,6 +741,10 @@ export type Synqux<
   /**
    * synced action を dispatch し、その裁定結果を自端末で処理し終えるまで待つ。
    * success / error はいずれも resolve し、全端末での適用完了は保証しない。
+   * 未 subscribe は throw する。synced でない action は即 reject する。
+   * synced の session で canRequest が false の間も、request にならず解決
+   * できないため即 reject する。standalone 中は canRequest を見ず、local に
+   * 即時適用した result で resolve する。
    */
   dispatchAndWait: (
     action: TAction,
@@ -933,7 +952,7 @@ export const createSynqux = <
   }
 
   // ---------------------------------------------------------------
-  // engine 状態の所有権 (SPEC-0001「engine 状態の所有権」を正とする)
+  // engine 状態の所有権 (SPEC.md「engine 状態の所有権」を正とする)
   // - instance 寿命: waker / hostForkActive / sessionGeneration / phase 通知 dedup 等の機構部品
   // - group 進行: ordering / lastPrunedBeforeSeq (session を跨いで持ち越す。
   //   同一 instance の別 group 再利用は非サポート — subscribe の JSDoc 参照)
@@ -2299,7 +2318,7 @@ export const createSynqux = <
           }
 
           // この fork は request 単位の worker であり、entity を所有する「現在の」
-          // session の syncState を適用時点で読むのが正 (SPEC-0001「engine 状態の
+          // session の syncState を適用時点で読むのが正 (SPEC.md「engine 状態の
           // 所有権」)。同一 group の再購読で残存 fork が新 session の配送を代行
           // しても、replay 印と決定性控えはその配送を記述するため意味論が一致する
           // (cross-group は id が別で entity に到達しない)。
@@ -2353,7 +2372,7 @@ export const createSynqux = <
             // dispatch は同期のため、await を挟まないここでの getState() だけが
             // 「この request 適用直後」の state を正確に指す — 以前は下の entity
             // 消滅待ち (interval poll) の後に読んでいたため、poll の初回判定までに
-            // 次の request が適用されると false positive になった (TASK-260810)
+            // 次の request が適用されると false positive になった
             verifyDeterminism(
               id,
               config.selectSynced(listener.getState() as TRoot),

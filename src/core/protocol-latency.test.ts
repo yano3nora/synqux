@@ -4,7 +4,7 @@ import { selectIsHost } from './selectors.js'
 import { createHubClient } from './test-fixtures.js'
 
 /**
- * プロトコルレイテンシの回帰ガード (Phase 3 / SPEC 改善ロードマップ 4)
+ * プロトコルレイテンシの回帰ガード (ADR-0002)
  *
  * fake timers 上の「simulation 時間」で、dispatch から全端末収束までの時間を測る。
  * v1 (100ms/1000ms ポーリング) の baseline は 直列 191ms/req・migration 回復

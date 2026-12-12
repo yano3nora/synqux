@@ -29,7 +29,6 @@ import type { SynquxActionMeta, SynquxSynced } from './types.js'
 
 /**
  * result 述語 (isSucceededResult / isMySucceededResult) の検証
- * (TASK-260825。旧 createSyncedActionMatchers の置換)
  *
  * 「chain 内の result は適用中の action のもの」の根拠は pre-stamp (ADR-0013)
  * + 直列 rootReducer (ADR-0001 Decision 8) + result-action 契約の 3 点。
@@ -341,8 +340,7 @@ describe('isMySucceededResult (defineSynqux 束縛)', () => {
   it('chain 外は「最後に適用された action の result」— automation の nested dispatch が上書きする', async () => {
     // standalone automation は外側 action の適用後に別 action を発行できる。
     // dispatch が戻ったあとの state.result は内側 action のもの (述語の保証は
-    // chain 内のみ、の表明)。automation × dispatchAndWait の複合問題は
-    // BACKLOG P1 参照
+    // chain 内のみ、の表明)
     const hub = createMemoryHub()
     const client = createHubClient(hub, {
       mode: 'standalone',

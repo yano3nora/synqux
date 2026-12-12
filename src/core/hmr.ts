@@ -1,12 +1,12 @@
 /**
- * HMR 一式の片割れ (TASK-260904)。bundler の hot context (Vite の `import.meta.hot`
+ * HMR 一式の片割れ。bundler の hot context (Vite の `import.meta.hot`
  * など) の `data` に singleton を保持し、module の再評価を跨いで同じ instance を
  * 返す。`replaceReducers` と対で使う — instance を保持しなければ差し替える先が
  * なく、差し替えなければ保持した instance が古い reducer のまま残る。
  *
  * synqux 固有の知識は持たない汎用 3 行だが、consumer 側の HMR 定型を README で
  * 説明する代わりに一式として配る (責務超過は承知の上で、consumer が自社 repo 群
- * に限られる private 寄りライブラリとして許容。docs/TASK-260904)。
+ * に限られる private 寄りライブラリとして許容)。
  *
  * hot の型は bundler 固有型を import せず、必要な `data` だけの構造型で受ける
  * (Vite の ViteHotContext は `data: any` のためそのまま渡せる)。hot が undefined

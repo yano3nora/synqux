@@ -9,7 +9,7 @@ import type { SynquxPhase, SynquxState } from '../core/slice.js'
  *
  * 読み取りは core selectors (`selectIsHost` / `selectPeers` / `selectSyncHealth`
  * 等) を consumer 自身の typed `useAppSelector` へ直接渡すのが canonical
- * (README / SPEC-0002)。薄い hook wrapper 群は `useAppSelector(selectIsHost)` に
+ * (README)。薄い hook wrapper 群は `useAppSelector(selectIsHost)` に
  * 対する付加価値がなく ADR-0023 で廃止した。ここに残るのは「購読開始の排他と
  * lifecycle」という react 固有の関心のみ
  */
@@ -24,7 +24,8 @@ type WithSynqux = { synqux: SynquxState }
  * 排他は state.synqux.phase で判定し、'idle' 以外なら何もしない — StrictMode /
  * 多重 mount の二重発火はこれで無害化される (subscribe 開始時の
  * phaseChanged('subscribing') は同期 dispatch のため、同一 commit 内でも安全)。
- * 失敗遷移は createSynqux の onSubscribeFailed で設定する
+ * 失敗遷移は createSynqux の onSubscribeFailed で設定する。
+ * signal を省略すると、30 秒の timeout を補う
  */
 export const useSynquxSubscription = <
   TRoot extends { synqux: SynquxState },

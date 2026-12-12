@@ -1,8 +1,7 @@
 /**
  * synqux - Client-host realtime sync for Redux apps
  *
- * 設計は docs/ADR-0001-design.md、同期仕様は docs/SPEC-0001-requests-sync.md、
- * 公開 API の境界と理由は docs/SPEC-0002-public-api.md を参照。
+ * 同期の仕様と公開 API の境界は SPEC.md、設計の決定は ADR label の issue を参照。
  */
 export const SYNQUX_VERSION = '0.22.1'
 
@@ -72,7 +71,7 @@ export {
   type SynquxSnapshotPolicy,
   type SynquxSubscribeOptions,
 } from './core/create-synqux.js'
-// HMR 一式の片割れ (instance 保持)。replaceReducers と対で使う (TASK-260904)
+// HMR 一式の片割れ (instance 保持)。replaceReducers と対で使う
 export { keepAcrossHmr, type HotContextLike } from './core/hmr.js'
 export {
   createSynquxRootReducer,

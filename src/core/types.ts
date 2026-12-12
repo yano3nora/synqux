@@ -40,7 +40,7 @@ export type Peer = {
   /**
    * host 生存確認の最終 heartbeat 時刻 (サーバ基準時刻)。host の間だけ
    * 定期更新される。未記録 (一度も host になっていない) の stale 判定は
-   * connected を起点にする (TASK-260812 / ADR-0016)
+   * connected を起点にする (ADR-0016)
    */
   lastSeenAt?: number
 

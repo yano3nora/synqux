@@ -1,7 +1,7 @@
 /**
  * pack smoke test — 「npm publish される tarball が消費者の手元で動くか」の gate
  *
- * 検証内容 (docs/TASK-260720-release-gate.md):
+ * 検証内容:
  * 1. npm pack の同梱物に LICENSE / README / dist が含まれる
  * 2. tarball を展開し、main / react / testing / firebase の 4 entry を
  *    消費者と同じ経路で runtime import できる (主要 export の存在まで確認)

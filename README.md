@@ -134,7 +134,7 @@ store.dispatch(add(1))
 If `state.counter.count` matches across every device (tab) subscribed to the same `groupId`, it works. The fastest way to try it locally: `npm run demo:emulator` + `npm run demo`, then open http://localhost:5173 in multiple tabs.
 
 React apps should subscribe through [`useSynquxSubscription`](#subscribe-from-react) instead of calling `subscribe` by hand.
-The instance-level `synqux.unsubscribe()` tears down the current session even when the subscribe return-value closure is not retained; see [ADR-0019](./docs/ADR-0019-instance-unsubscribe.md).
+The instance-level `synqux.unsubscribe()` tears down the current session even when the subscribe return-value closure is not retained; see [ADR-0019](https://github.com/yano3nora/synqux/issues/32).
 
 ### Three rules to remember
 
@@ -231,7 +231,7 @@ case 'game/harvest': {
 **Behavior.**
 
 - On the sync path, `meta.dispatched` is overwritten at request time with the transport's server-based clock (`serverNow()`).
-- Reducers may use `requestedBy` / `dispatched` for game decisions. Response fields (`responsedBy`, `responsed`, `ballot`, `seq`) are diagnostics for middleware, listeners, DevTools, and logs; do not branch synced state on them because dual-host candidates may differ (SPEC-0002).
+- Reducers may use `requestedBy` / `dispatched` for game decisions. Response fields (`responsedBy`, `responsed`, `ballot`, `seq`) are diagnostics for middleware, listeners, DevTools, and logs; do not branch synced state on them because dual-host candidates may differ.
 - Performance: the firebase transport subscribes to `.info/serverTimeOffset` once at connection and caches it, so `serverNow()` is `Date.now() + offset` — O(1), no round trip per request.
 - Caveat: in standalone mode, `dispatched` falls back to the device clock. A single device can't disagree with itself, but "server-based" is only guaranteed on the sync path.
 
@@ -264,7 +264,7 @@ export const finishTutorial = () => async () => {
 **Behavior.**
 
 - A standalone session does not connect, register presence, push requests, or read/write the transport snapshot. Local snapshots are read/written by default; `localSnapshots: false` disables them for this tutorial session.
-- `synqux.unsubscribe()` is an idempotent no-op without a session. It rejects during subscribe initialization; abort that path with the subscribe `signal`. It shares a single-flight teardown with the closure returned by `subscribe` ([ADR-0019](./docs/ADR-0019-instance-unsubscribe.md)).
+- `synqux.unsubscribe()` is an idempotent no-op without a session. It rejects during subscribe initialization; abort that path with the subscribe `signal`. It shares a single-flight teardown with the closure returned by `subscribe` ([ADR-0019](https://github.com/yano3nora/synqux/issues/32)).
 - Do not dispatch synced actions during the `unsubscribe → subscribe` transition window; the app-level thunk owns that exclusion.
 - Re-subscribing in synced mode restores the canonical snapshot. Local tutorial state is deliberately not merged.
 
@@ -398,7 +398,7 @@ if (result.type === 'error') { /* rejected */ }
 **Behavior.**
 
 - The contract is "until **this device** finishes processing the verdict". Apply-on-every-device cannot be guaranteed in a distributed system.
-- Both success and error (rejection) resolve with a Result. It rejects only on signal abort or unsubscribe; pick your own timeout via `AbortSignal.timeout()` etc.
+- Both success and error (rejection) resolve with a Result. It rejects on signal abort or unsubscribe, and immediately for a non-synced action, a duplicate pending hash, or `canRequest` being false in a synced session (it throws when not subscribed); pick your own timeout via `AbortSignal.timeout()` etc.
 
 ### Sync high-frequency ephemeral values (`channel`)
 
@@ -450,7 +450,7 @@ createSynqux({
 **Behavior.**
 
 - Once a second the host takes the largest `ackMs` of the last 10 seconds (in-flight responses included) and writes `slow` to presence when the verdict flips; `selectIsHostSlow` just reads the current host's flag. So the host decides "slow" at the first check after the wait exceeds the threshold, and "not slow" about 10 seconds after the last slow ack — presence delivery comes on top of both, and since the flag travels through the host's own upstream it arrives as late as the delay itself. Wording and UI are the consumer's choice.
-- Only adjudications whose `ackMs` exceeded `slowThresholdMs` are recorded. Each inspection is `{ requested, responsed, responsedBy, ballot, seq, snapshotBytes, ackMs }` where `responsed` is server-stamped on arrival (firebase: `logs/{groupId}/inspections/{requestId}`). `ackMs` is the host's wait from first send to commit ack; `snapshotBytes` × adjudication rate tells you whether the host's upstream bandwidth is the cause. Reading procedure: SPEC-0001 "Trouble Shooting".
+- Only adjudications whose `ackMs` exceeded `slowThresholdMs` are recorded. Each inspection is `{ requested, responsed, responsedBy, ballot, seq, snapshotBytes, ackMs }` where `responsed` is server-stamped on arrival (firebase: `logs/{groupId}/inspections/{requestId}`). `ackMs` is the host's wait from first send to commit ack; `snapshotBytes` × adjudication rate tells you whether the host's upstream bandwidth is the cause. Reading procedure: SPEC.md "Trouble Shooting".
 - Inspections are never pruned (a record is ~100 bytes); deleting them when a group is discarded is the consumer's data lifecycle, like `connections/`.
 - Throttling keeps the first write immediate and persists only the latest state at the end of each window; `flushOn` actions persist immediately; `unsubscribe` starts a pending write before disconnecting (it does not wait for the ack). Restore replays the responded requests after the snapshot, so a staler snapshot only means more replay. The cost: `fire: 'persisted'` listeners fire up to `throttleMs` later (hence the limit below half the 30s drop timeout), and the dual-host window widens by the same amount. Keep it off until inspections show a reason.
 
@@ -639,11 +639,11 @@ export const scenesSlice = createLocalSlice({
 - `createMemoryHub()` — a deterministic in-memory transport hub with fault injection (duplicate / delay / drop / subscription cutoff), for simulation tests of your slices and flows.
 - `assertActionIdempotency()` — an action repeat-contract harness with explicit mode declarations: `'idempotent'` for set-style actions, `'rejects-repeat'` for execute-once actions, `'repeatable'` to explicitly exempt intentionally repeatable ones (generic dispatcher actions whose behavior depends on the payload belong here — guard behaviors are covered by ordinary scenario tests, and operations that must run exactly once get a dedicated action whose reducer validation rejects repeats). The second application regenerates `hash` / `dispatched` to faithfully reproduce "same intent, different request" (ADR-0007 Amendment).
 - `createTestRootState(locals, synqux?)` — builds a root-state fixture with the reserved `state.synqux` slice filled in, for locals reducer / selector tests.
-- Action design guidelines and the sync-debugging playbook are in [SPEC-0001](./docs/SPEC-0001-requests-sync.md).
+- Action design guidelines and the sync-debugging playbook are in [SPEC.md](./SPEC.md).
 
 ## API Reference
 
-The authority on API boundaries, type signatures, and what is deliberately not provided is [SPEC-0002](./docs/SPEC-0002-public-api.md). This section is only the full export list with one-line descriptions (the public surface is pinned by regression tests in `src/index.test.ts`; update this table and SPEC-0002 together with any change).
+The authority on type signatures and contracts is the code and its JSDoc; the API boundary is described in [SPEC.md](./SPEC.md). This section is only the full export list with one-line descriptions (the public surface is pinned by regression tests in `src/index.test.ts`; update this table together with any change).
 
 ### `synqux` (main entry)
 
@@ -655,6 +655,8 @@ Setup layer (touched only by the single setup file in your template):
 | `createSynquxRootReducer({ isSyncedAction, syncedKey, synced, locals })` | Serial rootReducer helper ("synced is pure, locals see earlier stages"). Primitive-style helper — the definition's wiring phase calls this internally; use directly only with hand-wired stores. Takes a `syncedKey` plus a single synced reducer, auto-stamps a default success result on synced actions (ADR-0013), and returns `rootReducer` / `selectSynced` / `isSyncedAction` to spread into the core `createSynqux` config |
 | `keepAcrossHmr(hot, key, create)` | Keeps a singleton (the instance, the store) in the bundler's `hot.data` across module re-evaluation; creates it every time when `hot` is undefined (production). The holder half of the dev HMR set with `replaceReducers` / `replaceRules` — reducers, automations, and listeners are swappable; middleware / transport modules need a full reload from the bundler side. Takes a `{ data }` object structurally (Vite's `import.meta.hot`; webpack's `module.hot` is not supported — its `data` starts undefined and persists only via `dispose`) |
 | `localStorageSnapshotStore()` | Default browser persistence for standalone mode. Pass to `localSnapshots` to use or replace explicitly |
+| `generateActionHash()` | Issues a synced action `hash` (ulid). `createSyncedAction` stamps it for you; call it directly only when building a synced action by hand |
+| `acceptsResponse(stored, patch, expected)` | The CAS verdict for `respondRequest` (transport contract 18). For transport adapter authors: share this instead of re-implementing the comparison |
 | `synquxReducer` | Internal slice reducer mounted at the reserved key `state.synqux` (for the primitive wiring style) |
 | `synquxRestored` | Internal snapshot-restore action. Match it in a primitive-style rootReducer to swap in the full synced state (**never dispatch from a consumer**) |
 | `SYNQUX_VERSION` / `SYNQUX_SCHEMA_VERSION` | Package version / wire format (envelope) schema version |
@@ -751,13 +753,12 @@ This is the only export — reading is done by passing the core selectors (`sele
 │ ├ react/      … subscription hook (synqux/react)
 │ └ testing/    … in-memory transport / idempotency harness (synqux/testing)
 ├ demo/         … manual sync check on the firebase emulator (not published; type-checked by npm test)
-├ docs/         … specs and decision records (SPEC / ADR / TASK)
+├ SPEC.md       … mechanism, invariants, known issues, API boundary
 └ mise.toml     … toolchain (node pin, git hooks)
 ```
 
-- Spec authority: [SPEC-0001-requests-sync](./docs/SPEC-0001-requests-sync.md) (mechanism, invariants, known issues)
-- API boundary: [SPEC-0002-public-api](./docs/SPEC-0002-public-api.md)
-- Decisions: [ADR-0001](./docs/ADR-0001-design.md) (overall design) / [ADR-0002](./docs/ADR-0002-host-seq.md) (host-assigned seq) / [ADR-0003](./docs/ADR-0003-sync-health.md) (stall detection) / [ADR-0004](./docs/ADR-0004-sync-auto-recovery.md) (auto recovery) / [ADR-0005](./docs/ADR-0005-requests-retention.md) (retention) / [ADR-0006](./docs/ADR-0006-presence-reregistration.md) (presence re-registration) / [ADR-0007](./docs/ADR-0007-action-repeat-contract.md) (action repeat contract) / [ADR-0008](./docs/ADR-0008-result-envelope-reshape.md) (Result / wire v3) / [ADR-0009](./docs/ADR-0009-trust-model.md) (trust model) / [ADR-0010](./docs/ADR-0010-response-immutability-and-fork-survival.md) (frozen response resend) / [ADR-0011](./docs/ADR-0011-snapshot-fencing.md) (snapshot fencing) / [ADR-0012](./docs/ADR-0012-transport-failure-and-abort.md) (failure notification / abort)
+- Spec authority: [SPEC.md](./SPEC.md) (mechanism, invariants, known issues, API boundary)
+- Decisions are GitHub issues with the [`ADR` label](https://github.com/yano3nora/synqux/issues?q=label%3AADR); `ADR-NNNN` in code and docs is the number in the issue title. [ADR-0001](https://github.com/yano3nora/synqux/issues/14) (overall design) / [ADR-0002](https://github.com/yano3nora/synqux/issues/15) (host-assigned seq) / [ADR-0003](https://github.com/yano3nora/synqux/issues/16) (stall detection) / [ADR-0004](https://github.com/yano3nora/synqux/issues/17) (auto recovery) / [ADR-0005](https://github.com/yano3nora/synqux/issues/18) (retention) / [ADR-0006](https://github.com/yano3nora/synqux/issues/19) (presence re-registration) / [ADR-0007](https://github.com/yano3nora/synqux/issues/20) (action repeat contract) / [ADR-0008](https://github.com/yano3nora/synqux/issues/21) (Result / wire v3) / [ADR-0009](https://github.com/yano3nora/synqux/issues/22) (trust model) / [ADR-0010](https://github.com/yano3nora/synqux/issues/23) (frozen response resend) / [ADR-0011](https://github.com/yano3nora/synqux/issues/24) (snapshot fencing) / [ADR-0012](https://github.com/yano3nora/synqux/issues/25) (failure notification / abort)
 
 ### Getting Started
 ```sh

@@ -45,7 +45,7 @@ The test passes when **the ledger count and hash match exactly in every tab**. A
 difference means there is a bug in ordering or exactly-once application.
 
 Closing a tab during a storm adds host migration. A known tradeoff in the dual-host
-window (SPEC-0001, "Design Tradeoffs") can cause a temporary divergence. Treat a
+window (SPEC.md, "既知トレードオフ") can cause a temporary divergence. Treat a
 mismatch as a bug **only during stable operation without a host change**.
 
 ## Bot mode

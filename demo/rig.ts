@@ -13,10 +13,10 @@ import {
 } from 'firebase/database'
 
 /**
- * TASK-260812 Phase A-2: host stall diagnostic rig (demo only; not built or published)
+ * ADR-0016: host stall diagnostic rig (demo only; not built or published)
  *
  * An in-memory event log for finding what stops in an inactive host tab.
- * Observation points correspond to the decision table (TASK-260812 A-3):
+ * Observation points correspond to the decision table of ADR-0016:
  *
  * - tick        : actual chained timer interval -> timer throttling level
  * - lifecycle   : visibilitychange / freeze / resume / pagehide / pageshow

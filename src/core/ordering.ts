@@ -27,7 +27,7 @@ export type OrderingState = {
 
 export type Ordering = {
   /**
-   * snapshot の正史へ復元する (TASK-260719):
+   * snapshot の正史へ復元する:
    * - appliedSeq / appliedWindow / appliedIds: snapshot で完全置換
    * - maxSeenBallot: fencing を後退させないよう観測最大を維持
    * - myBallot: beginHosting の番号、myIssuedSeq / maxObservedSeq: 発行高水位・観測最大として維持
@@ -174,7 +174,7 @@ export const createOrdering = (): Ordering => {
 
   return {
     /**
-     * snapshot の正史へ復元する (TASK-260719):
+     * snapshot の正史へ復元する:
      * - appliedSeq / appliedWindow / appliedIds: snapshot で完全置換
      * - maxSeenBallot: fencing を後退させないよう観測最大を維持
      * - myBallot: beginHosting の番号、myIssuedSeq / maxObservedSeq: 発行高水位・観測最大として維持

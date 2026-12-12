@@ -1,15 +1,34 @@
-# SPEC: requests 同期基盤
+# SPEC
+
+synqux のドメインを書く。対象は、同期の仕組み、不変条件、用語、公開 API の境界である。
+技術的なアーキテクチャと、この repo での作業の進め方は `AGENTS.md` に書く。
+本文の `ADR-NNNN` は、設計の決定の番号である。`ADR` label の issue を、番号で検索する。
+
+## 用語
+
+- `request`
+    - client の action を host へ判定依頼するための封筒。`requestedBy` / `result` と、裁定後は `(ballot, seq)` を持つ
+- `response`
+    - host による request への裁定。受理なら全端末が action を適用、拒否なら `result` の通知のみ
+- `host`
+    - 同期グループの単一権威。接続端末プールから決定的に導出され、離脱時は自動で移譲される (host migration)
+- `seq` / `ballot`
+    - host が裁定時に採番する適用順連番と、裁定の試行ごとに進む番号 (fencing)。ballot は host の任期の番号ではなく、host が替わらなくても進む。host の交代は `responsedBy` の変化で読む。封筒に焼かれた seq が「実際に適用された順序」の ground truth であり、「appliedSeq + 1 を適用する」線形化の基盤 (ADR-0002)
+- `snapshot`
+    - host が永続化する同期対象 state の全量コピー。途中参加・リロード時の restore 起点
+- `transport`
+    - 同期インフラの抽象。request の push / 変更購読 / snapshot 永続化を提供する
 
 ## Overview
 
-端末間 synced state 同期基盤の仕様。仕組み・前提知識・既知の問題・設計ガイドラインをまとめる。core は transport 抽象にのみ依存し (`docs/SPEC-0002-public-api.md`)、Firebase Realtime Database は adapter 実装の 1 つ (`synqux/firebase`)。本文の firebase 表記は「最初の transport 実装」としての説明であり、仕組み自体は infra 非依存。
+端末間 synced state 同期基盤の仕様。仕組み・前提知識・既知の問題・設計ガイドラインをまとめる。core は transport 抽象にのみ依存し、Firebase Realtime Database は adapter 実装の 1 つ (`synqux/firebase`)。本文の firebase 表記は「最初の transport 実装」としての説明であり、仕組み自体は infra 非依存。
 
 - 目的: 同期まわりの不具合調査・改修時に「どこまでが設計意図で、どこからがバグか」を即判断できる状態にする
 - 詳細はコードとその周辺コメントを正とし、本書は「どこを読めばよいか」と「なぜ成り立つか」だけを示す
 
 ### 同期モデルの選定
 
-採用しているのは Server / Client 方式のうち**クライアントホスト型 (リレーサーバ)**。専用サーバ型と比べてサーバの開発・保守運用コストを丸ごとカットでき、協力型・ターン制の少人数マルチプレイに向く。反面 host に負荷とロジックが集中するため、同期速度・平等性が重視されるリアルタイム対戦には不向き。P2P・専用サーバ型との比較と選定背景は下図を参照。
+採用しているのは Server / Client 方式のうち**クライアントホスト型 (リレーサーバ)**。専用サーバ型と比べてサーバの開発・保守運用コストを丸ごとカットでき、協力型・ターン制の少人数マルチプレイに向く。反面 host に負荷とロジックが集中するため、同期速度・平等性が重視されるリアルタイム対戦には不向き。
 
 ### Trust model
 
@@ -17,7 +36,6 @@ synqux は、consumer が認証・認可した**協調的な非敵対クライ�
 
 ただし、room 外からの読み書きや情報漏えいを防ぐアクセス制御まで不要になるわけではない。Firebase Authentication、room membership に基づく Security Rules、group 終了時のデータ削除は consumer の責務とする。`demo/database.rules.json` の全 read/write 許可は emulator 専用であり、本番へ流用しない。
 
-![Realtime Sync by Client-Host Model](assets/realtime-sync-by-client-host-model.svg)
 
 ## 前提知識
 
@@ -33,7 +51,7 @@ synqux は、consumer が認証・認可した**協調的な非敵対クライ�
 - **host 生存監視 (liveness)** — `src/core/create-synqux.ts` (`startHostLivenessEngine`)、ADR-0016
     - host は `heartbeatIntervalMs` (既定 30s) ごとに presence の `lastSeenAt` をサーバ時刻で touch する。他端末は `staleThresholdMs` (既定 180s) を超えて沈黙した host を `demotePeer` で guest へ降格し、pool の変化として既存の host migration に合流させる (`deriveHostId` は純粋関数のまま)
     - 誤検知防御: observer は現在の host の観測開始から閾値経過まで判定しない (再昇格直後・途中参加直後の猶予)。demote 後に host 候補が残らない場合は降格しない (最悪でも現状維持)。降格された端末の復帰は consumer の `setRole` 判断
-    - → tab freeze 等で「presence は生きているが host が沈黙する」停止 (TASK-260812 で実測再現) が、閾値経過で自動的に migration へ倒れる。`hostLiveness: false` で無効化できる
+    - → tab freeze 等で「presence は生きているが host が沈黙する」停止 (ADR-0016 で実測再現) が、閾値経過で自動的に migration へ倒れる。`hostLiveness: false` で無効化できる
 - **各端末の request 処理 fork** — `src/core/create-synqux.ts` (`requestListener`)
     - 全端末が request ごとに fork を持ち、「自分が host か」を監視し続ける。fork は request が適用されるまで生存し、dual-host 窓の敗者の再裁定も引き受ける (ADR-0002)。待機はイベント駆動 (state 変化の notify) で、ポーリングは安全網のみ
     - host は「未適用の裁定済み request が残る間」と「自分の appliedSeq が耐久化済み水位 (snapshot fence) より遅れている間」は裁定しない (直列裁定ゲート + catch-up barrier、ADR-0029)。水位は昇格直後に snapshot を読み直して確定し、fence 購読で最新に保つ。裁定の書き込みは観測済み response との CAS で、他 host の確定済み裁定は置換できず、棄却時は返された現在値を採用する
@@ -43,7 +61,7 @@ synqux は、consumer が認証・認可した**協調的な非敵対クライ�
     - **ballot の意味**: ballot は、裁定の試行ごとに進む番号である。host は、自分の ballot が観測した最大以下なら「観測した最大 + 1」を取る。自分の裁定が保存されると自分も観測するので、次の裁定で進む。host の任期の番号ではないので、host が替わらなくても進む
         - host の交代は、`responsedBy` の変化で読む
         - 役割は 3 つである。同じ seq の勝者の決定、負けた request の再裁定の判定、snapshot の巻き戻しの防止
-        - `docs/` の ADR と TASK は、この番号を旧名の `epoch` で書いている
+        - ADR-0033 までの ADR は、この番号を旧名の `epoch` で書いている
     - **任期の境界**: host は、裁定した任期が続いているときだけ respond を送る
         - 再送の待機中や ack 待ち中に降格を観測したら、凍結済みの response を送らずに捨てる。request は、その時点の host が裁定し直す
         - 送信を放棄した裁定をやり直すときは、新しい ballot を取る。理由: 放棄した response は、ack が失われただけで保存済みのことがある。同じ `(ballot, seq)` でやり直すと、CAS が再送とみなして保存済みの裁定を上書きする
@@ -85,9 +103,8 @@ synqux は、consumer が認証・認可した**協調的な非敵対クライ�
 
 ## 同期の仕組み
 
-クライアントホスト型を Redux × transport で実現する。redux store は「synqux 内部 slice (`state.synqux` = 接続端末の管理と受信 request の置き場)」と「consumer の synced slice (同期対象状態)」に分かれ、peers と requests を transport と同期させる。全体コンセプトは下図 (移植元の firebase 構成の図。connections/requests/game は state.synqux.connections / state.synqux.requests / synced slice に対応)、action 1 件が適用されるまでの流れは後述のシーケンスの通り。
+クライアントホスト型を Redux × transport で実現する。redux store は「synqux 内部 slice (`state.synqux` = 接続端末の管理と受信 request の置き場)」と「consumer の synced slice (同期対象状態)」に分かれ、peers と requests を transport と同期させる。action 1 件が適用されるまでの流れは、後述のシーケンスの通り。
 
-![Sync with Firebase and Redux](assets/sync-with-firebase-and-redux.svg)
 
 ```txt
 client                      firebase                     host
@@ -120,7 +137,7 @@ client                      firebase                     host
 
 ### tutorial (local 分岐 session)
 
-tutorial は instance の `synqux.unsubscribe()` で現在の購読を破棄してから、`synqux.subscribe({ mode: 'standalone', localSnapshots: false })` で独立 session として開始する (`docs/ADR-0019-instance-unsubscribe.md`)。再現テスト: `src/core/session-mode.test.ts` / `src/core/instance-unsubscribe.test.ts`
+tutorial は instance の `synqux.unsubscribe()` で現在の購読を破棄してから、`synqux.subscribe({ mode: 'standalone', localSnapshots: false })` で独立 session として開始する (ADR-0019)。再現テスト: `src/core/session-mode.test.ts` / `src/core/instance-unsubscribe.test.ts`
 
 - standalone session は group に presence 登録せず、request の送受信・host 責務・transport snapshot の read/write を行わない。一方、local snapshot は既定で read/write し、この tutorial のように `localSnapshots: false` を指定した session でだけ無効になる。synced action は local に即時適用される
 - 切替中は phase が `live → idle → subscribing → live` と遷移する。この窓で synced action を dispatch しないことは consumer の tutorial 開始・終了 thunk の責務
@@ -190,17 +207,6 @@ NOTE: `markApplied` を dispatch **前**へ前倒しする案は不可 (dispatch
 7. **action への fire-and-forget な反応は listeners で書く** (ADR-0017 / ADR-0020): 外部通知・演出・記録は listeners に集約する。既定 scope は synced action のみで、local action も監視する rule は `scope: 'all'` を指定する。synqux middleware 後段の手書き listener や React hook での自作は、配置順序・restore replay の再送・host ゲート漏れの温床になるため禁止する。synced action に追従する local state は locals reducer の `extraReducers` で決定的に表現し、local action の dispatch を伴う反応だけは consumer の RTK listener に残す
 8. **graceful でない effect は process を止めるな** (ADR-0021 Decision 5): スレッドを止める UI (alert / confirm) や navigation (location.reload) を含む effect は `fire: 'persisted'` の宣言を**必須**とし、rule 配列の最後に置き、「以後の進行が止まってよい終端イベント」(reset 等) に限る。`'applied'` のままだと effect が host の snapshot 永続化を kill し、リロード後の全量再配送と合わさって無限リロードを作る (既知の問題の同名行を参照)。`'persisted'` でも解決しないことも自覚する: alert は発火時点以降の裁定・適用・他 rule の effect を凍らせる。並走する他 rule の in-flight effect は reload に殺され得る。cross-device の同時到達も「必ず 1 回実行される」ことも保証されない (watermark 未達は有界時間で warn + drop)
 
-## 改善ロードマップ
-
-優先順。背景は既知の問題・設計ガイドラインを参照。
-
-1. ~~**冪等性テストハーネス**~~ → **Phase 1 で対応済み** (`synqux/testing` の `assertActionIdempotency`)。consumer CI への組み込みが残タスク
-2. ~~**既知の問題の修正**: ①の concat 評価固定 / ①′の処理中 Set ガード~~ → **Phase 1 で対応済み**。consumer 側の toggle 系 action の set 化は残タスク
-3. ~~**host 採番の連番導入**~~ → **Phase 3 で対応済み** (ADR-0002)。②は機構ごと根絶
-4. ~~**同時操作の負荷実測**~~ → **Phase 3 で対応済み** (`src/core/protocol-latency.test.ts`)。イベント駆動化後は直列 2ms/req・migration 回復 10ms (v1 比 ~96x / ~51x)
-5. ~~**seq gap の検知・自動回復・consumer 通知**~~ → **sync health iteration 1 / 2 で対応済み** (ADR-0003 / ADR-0004)
-6. ~~**snapshot 書き込み削減**: 全量 JSON set を N request ごとなどへ~~ → **ADR-0030 で対応済み** (`snapshot.throttleMs` の時間 window 間引き、既定 off。帯域コストは移植元 consumer の本番で問題化)。1 回の重さ自体を減らす diff snapshot / state 分割は BACKLOG
-
 ## Trouble Shooting: 同期不具合の調査手順
 
 requests / game state の export があれば、端末ログなしで大半を確定できる。
@@ -248,3 +254,38 @@ print('slow', len(l), *(['p50', l[len(l) // 2], 'max', l[-1], 'seq', s[0], '-', 
 - **機構**: reset の裁定後、host 上では local echo の changed → 適用 → listener effect (alert でスレッド全停止 → reload) が `persistSnapshot` より先に走り、snapshot が reset 前のまま残る。リロード後の再購読は stale snapshot を restore し、全量購読 (ADR-0002 Decision 5) が reset envelope を再配達、当時の実装では live 遷移が一括配送より先だったため listener が再発火してループが確定した
 - **調査の当たり**: snapshot (`games/{groupId}`) の fence と requests export の最大 seq を比べる。**fence の appliedSeq が封筒の seq より恒常的に古い**なら「post-adjudication の保存が殺されている」サイン。listener の effect に navigation / blocking UI がないかを見る
 - **対策後の確認**: ADR-0021 の 4 防衛線 (初回購読 barrier / replay 印 / `fire: 'persisted'` / checkpoint) 導入後は、stale snapshot が残っても再購読 host の checkpoint が fence を進め、replay では listener が発火しない。reset 系 listener は `fire: 'persisted'` を宣言していること (設計ガイドライン 8)
+
+## 公開 API の境界
+
+型シグネチャと契約の正は、コードの型と JSDoc である。この節は、境界の線引きだけを書く。
+
+- core は「順序保証つき request/response ステートマシン」と、裁定を通さない channels (ADR-0028) を持つ。transport への依存と consumer アプリへの依存は、すべて注入で受ける
+- 同期状態は、ファクトリが返す instance の内部に持つ。module 変数に持たない
+- ゲーム開発者層の hook と selector に、request の語彙を出さない。action の meta にある `seq` / `ballot` は診断用で、synced state の分岐に使わない。`RequestEnvelope` / `SynquxTransport` は adapter 実装者向けである
+- synced slice は 1 つに限る。理由: host の成否判定の位置と snapshot の単位を、単一の subtree に固定する。複数ドメインは、consumer が 1 slice に畳む
+
+### subpath exports
+
+| subpath | 対象 | 正 |
+| --- | --- | --- |
+| `synqux` | セットアップ層、reducer ヘルパー、consumer の型語彙 | `src/index.ts`。runtime export の一覧は `src/index.test.ts` が固定する |
+| `synqux/react` | ゲーム開発者層。`useSynquxSubscription` だけを持つ (ADR-0022 / ADR-0023) | `src/react/index.ts` |
+| `synqux/testing` | consumer の CI と、この repo の simulation test | `src/testing/` |
+| `synqux/firebase` | firebase の transport adapter | `src/firebase/index.ts` |
+
+### Transport の契約
+
+adapter 実装者向けの契約は、`src/core/types.ts` の `SynquxTransport` の JSDoc に番号付きで書く。コードと ADR は、この番号を「契約 18」の形で参照する。
+
+### wire format
+
+封筒の型は `src/core/types.ts` の `RequestEnvelope`、形式バージョンは `SYNQUX_SCHEMA_VERSION` である。
+
+- 形式バージョンの不一致は、検出して明示的に拒否する
+- payload は push のとき、result は裁定のときに、core が JSON 文字列にする。理由: transport が undefined を落とし、空配列を消す問題を、core で一度だけ解く
+- snapshot は、key の順序を決定的にした JSON にする。どの transport でも同一のバイト列になり、export の解析手順が infra に依存しない
+- 形式バージョンの履歴: v2 は host 採番 seq (ADR-0002)、v3 は result の構造化と `responsed` (ADR-0008)、v4 は `epoch` から `ballot` への改名
+
+## 要確認
+
+なし。
