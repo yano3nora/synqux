@@ -119,6 +119,10 @@ export const gameReducer: Reducer<GameState> = (
         log: state.log.concat('random'),
       }
 
+    // reducer の不具合の代表例: 試し実行で例外を投げる
+    case 'game/throw':
+      throw new Error('reducer exploded')
+
     case 'game/forbidden': {
       // reducer が唯一の判定器: validation 失敗は state を変えず error を積む
       // (message なし = log 専用の拒否として dispatch が省略される経路)

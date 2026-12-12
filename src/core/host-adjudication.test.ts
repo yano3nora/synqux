@@ -63,6 +63,49 @@ describe('host 裁定 lifecycle', () => {
     }
   })
 
+  it('reducer が例外を投げる request を拒否として裁定し、後続の request を全端末へ適用する', async () => {
+    const hub = createMemoryHub()
+    const a = createHubClient(hub)
+    const b = createHubClient(hub)
+    await a.sync.subscribe({ store: a.store, groupId: GROUP_ID })
+    await b.sync.subscribe({ store: b.store, groupId: GROUP_ID })
+    await settle()
+
+    a.store.dispatch({ type: 'game/increment', payload: 1 })
+    await settle()
+    const before = a.store.getState().game
+
+    a.store.dispatch({ type: 'game/throw' })
+    await settle()
+
+    // 例外は seq を消費した拒否として確定する。未裁定のまま残らない
+    const thrown = hub.inspect.requests(GROUP_ID)[1]!
+    expect(thrown).toMatchObject({ seq: 2, responsedBy: 'peer-2' })
+    const thrownResult = JSON.parse(thrown.result!) as Record<string, unknown>
+    expect(thrownResult).toMatchObject({
+      type: 'error',
+      log: 'reducer exploded',
+    })
+    // message が無い拒否は、ログ専用で dispatch されない
+    expect(thrownResult.message).toBeUndefined()
+    for (const client of [a, b]) {
+      expect(client.store.getState().game).toEqual(before)
+    }
+
+    b.store.dispatch({ type: 'game/increment', payload: 2 })
+    await settle()
+
+    expect(hub.inspect.requests(GROUP_ID)[2]).toMatchObject({ seq: 3 })
+    expect(resultType(hub.inspect.requests(GROUP_ID)[2]!)).toBe('success')
+    for (const client of [a, b]) {
+      expect(client.store.getState().game.count).toBe(3)
+      expect(client.store.getState().game.log).toEqual([
+        'increment:1',
+        'increment:2',
+      ])
+    }
+  })
+
   it('snapshot 失敗が確定済み success response を error で上書きしない', async () => {
     const hub = createMemoryHub()
     const a = createHubClient(hub)

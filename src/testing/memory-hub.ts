@@ -50,6 +50,15 @@ export type MemoryHub = {
     disconnect(peerId: Peer['id']): void
     /** 該当端末の全購読を回復不能に打ち切り、onError を配送する (permission denied の模擬、契約 8) */
     cancelSubscriptions(peerId: Peer['id']): void
+    /**
+     * 端末が検知しない双方向の通信遮断を模す。presence は残る。
+     * 遮断中は、その端末への配送を溜め、その端末の書き込みと loadSnapshot を保留する。
+     * pushRequest だけは、自端末の購読へ added をすぐ流す (実 SDK の local echo)。
+     * serverNow は止めない (実 adapter は手元の offset で答える)。
+     * heal() は、保留した書き込みを呼び出し順で着地させる。
+     * 端末は、溜めた配送、着地した書き込みの配送、書き込みの結果の順に受け取る
+     */
+    partition(peerId: Peer['id']): { heal(): void }
   }
 
   /** テストの assert 用の覗き窓。返り値はすべて deep copy */
@@ -144,10 +153,21 @@ type SnapshotHold = {
   buffered: (() => void)[]
 }
 
+type Partition = {
+  /** 保留した書き込み。heal が呼び出し順で、同期に着地させる */
+  writes: (() => void)[]
+  /** 遮断中に届くはずだった配送。発生順 */
+  deliveries: (() => void)[]
+  /** heal の後、溜めた配送と書き込みの配送を端末が受け取り終えたら解決する */
+  drained: Promise<void>
+  markDrained: () => void
+}
+
 type StoredSnapshot = { fence: SnapshotFence; payload: string }
 
 type FenceSubscriber = {
   key: string
+  peerId: Peer['id']
   handler: (fence: SnapshotFence) => void
   active: boolean
 }
@@ -157,6 +177,14 @@ type CountedFailure = {
 }
 
 const clone = <T>(value: T): T => structuredClone(value)
+
+const createPartition = (): Partition => {
+  let markDrained = (): void => undefined
+  const drained = new Promise<void>((resolve) => {
+    markDrained = resolve
+  })
+  return { writes: [], deliveries: [], drained, markDrained }
+}
 
 const formatRequestId = (sequence: number): string =>
   sequence.toString().padStart(12, '0')
@@ -190,6 +218,17 @@ export function createMemoryHub(): MemoryHub {
   const snapshotFailure: CountedFailure = { remaining: 0 }
   const snapshotHolds = new Map<Peer['id'], SnapshotHold>()
   const fenceSubscribers: FenceSubscriber[] = []
+  const partitions = new Map<Peer['id'], Partition>()
+
+  /** 遮断中の端末への配送は溜め、そうでなければすぐ実行する */
+  const deliverTo = (peerId: Peer['id'], deliver: () => void): void => {
+    const partition = partitions.get(peerId)
+    if (partition !== undefined) {
+      partition.deliveries.push(deliver)
+      return
+    }
+    deliver()
+  }
 
   /** fence 購読へ server 確定値だけを非同期配送する (契約 13。楽観 echo は作らない) */
   const notifyFenceSubscribers = (key: string, fence: SnapshotFence): void => {
@@ -197,11 +236,13 @@ export function createMemoryHub(): MemoryHub {
       if (subscriber.key !== key || !subscriber.active) {
         continue
       }
-      setTimeout(() => {
-        if (subscriber.active) {
-          subscriber.handler(clone(fence))
-        }
-      }, 0)
+      deliverTo(subscriber.peerId, () => {
+        setTimeout(() => {
+          if (subscriber.active) {
+            subscriber.handler(clone(fence))
+          }
+        }, 0)
+      })
     }
   }
 
@@ -291,13 +332,17 @@ export function createMemoryHub(): MemoryHub {
     }, 0)
   }
 
-  const enqueue = (subscriber: Subscriber, task: () => void): void => {
+  const enqueueNow = (subscriber: Subscriber, task: () => void): void => {
     if (!subscriber.active) {
       return
     }
 
     subscriber.queue.push(task)
     scheduleSubscriber(subscriber)
+  }
+
+  const enqueue = (subscriber: Subscriber, task: () => void): void => {
+    deliverTo(subscriber.peerId, () => enqueueNow(subscriber, task))
   }
 
   const enqueueRequest = (
@@ -417,7 +462,31 @@ export function createMemoryHub(): MemoryHub {
       return { group: getGroup(groupId), peerId: selfId, groupId }
     }
 
-    return {
+    const activePartition = (): Partition | undefined =>
+      selfId === null ? undefined : partitions.get(selfId)
+
+    /**
+     * 遮断中の呼び出しを heal まで保留し、結果を溜まった配送の後に返す。
+     * 理由: 1 本の接続は、サーバーが送った順序を保つ。
+     * 通常時は元の関数をそのまま呼ぶ。呼び出しと同期に書き込む挙動を変えない
+     */
+    const throughPartition =
+      <A extends unknown[], R>(call: (...args: A) => Promise<R>) =>
+      (...args: A): Promise<R> => {
+        const partition = activePartition()
+        if (partition === undefined) {
+          return call(...args)
+        }
+        return (async () => {
+          const result = await new Promise<R>((resolve) => {
+            partition.writes.push(() => resolve(call(...args)))
+          })
+          await partition.drained
+          return result
+        })()
+      }
+
+    const transport = {
       async connect(options) {
         if (connected && !closed) {
           throw new Error('Memory transport is already connected')
@@ -549,28 +618,60 @@ export function createMemoryHub(): MemoryHub {
       },
 
       async pushRequest(envelope) {
-        const { group, groupId: boundGroupId } = assertConnected()
+        const { group, peerId, groupId: boundGroupId } = assertConnected()
         if (envelope.groupId !== boundGroupId) {
           throw new Error('Request groupId must match connected group')
         }
 
+        // id は呼び出し時に決まる (実 SDK の push id は端末側で作る)
         const id = formatRequestId(nextRequestSequence)
         nextRequestSequence += 1
 
         const stored: RequestEnvelope = { ...clone(envelope), id }
-        group.requests.push(stored)
 
-        const deliveryId = nextDeliveryId
-        nextDeliveryId += 1
-        for (const subscriber of group.requestSubscribers) {
-          enqueueRequest(subscriber, {
-            deliveryId,
-            requestId: id,
-            event: 'added',
-            task: () => subscriber.handlers.onAdded(clone(stored)),
-          })
+        // 遮断中は、自端末の購読へだけ先に流す。着地の配送では、流し済みの購読を除く
+        const echoed = new Set<RequestSubscriber>()
+        const partition = activePartition()
+        if (partition !== undefined) {
+          for (const subscriber of group.requestSubscribers) {
+            if (subscriber.peerId === peerId) {
+              echoed.add(subscriber)
+              enqueueNow(subscriber, () =>
+                subscriber.handlers.onAdded(clone(stored)),
+              )
+            }
+          }
         }
 
+        const land = (): void => {
+          group.requests.push(stored)
+
+          const deliveryId = nextDeliveryId
+          nextDeliveryId += 1
+          for (const subscriber of group.requestSubscribers) {
+            if (echoed.has(subscriber)) {
+              continue
+            }
+            enqueueRequest(subscriber, {
+              deliveryId,
+              requestId: id,
+              event: 'added',
+              task: () => subscriber.handlers.onAdded(clone(stored)),
+            })
+          }
+        }
+
+        if (partition === undefined) {
+          land()
+          return { id }
+        }
+        await new Promise<void>((resolve) => {
+          partition.writes.push(() => {
+            land()
+            resolve()
+          })
+        })
+        await partition.drained
         return { id }
       },
 
@@ -716,19 +817,26 @@ export function createMemoryHub(): MemoryHub {
       },
 
       subscribeSnapshotFence(key, handler) {
-        assertConnected()
-        const subscriber: FenceSubscriber = { key, handler, active: true }
+        const { peerId } = assertConnected()
+        const subscriber: FenceSubscriber = {
+          key,
+          peerId,
+          handler,
+          active: true,
+        }
         fenceSubscribers.push(subscriber)
 
         // 保存済み fence があれば初期値として配送する (契約 13)
         const stored = snapshots.get(key)
         if (stored !== undefined) {
           const initialFence = clone(stored.fence)
-          setTimeout(() => {
-            if (subscriber.active) {
-              subscriber.handler(clone(initialFence))
-            }
-          }, 0)
+          deliverTo(peerId, () => {
+            setTimeout(() => {
+              if (subscriber.active) {
+                subscriber.handler(clone(initialFence))
+              }
+            }, 0)
+          })
         }
 
         return () => {
@@ -807,6 +915,21 @@ export function createMemoryHub(): MemoryHub {
             )
         }
       },
+    } satisfies SynquxTransport
+
+    return {
+      ...transport,
+      disconnect: throughPartition(transport.disconnect),
+      updateSelf: throughPartition(transport.updateSelf),
+      heartbeat: throughPartition(transport.heartbeat),
+      demotePeer: throughPartition(transport.demotePeer),
+      respondRequest: throughPartition(transport.respondRequest),
+      pruneRequests: throughPartition(transport.pruneRequests),
+      saveSnapshot: throughPartition(transport.saveSnapshot),
+      loadSnapshot: throughPartition(transport.loadSnapshot),
+      inspectResponse: throughPartition(transport.inspectResponse),
+      publishChannel: throughPartition(transport.publishChannel),
+      removeChannelValue: throughPartition(transport.removeChannelValue),
     }
   }
 
@@ -929,6 +1052,59 @@ export function createMemoryHub(): MemoryHub {
               ),
             )
           }
+        }
+      },
+
+      partition(peerId) {
+        const partition = partitions.get(peerId) ?? createPartition()
+        partitions.set(peerId, partition)
+
+        return {
+          heal() {
+            if (partitions.get(peerId) !== partition) {
+              return
+            }
+            partitions.delete(peerId)
+
+            // 溜めた配送を購読の queue へ先に積み、その後ろへ書き込みの配送を積む
+            for (const deliver of partition.deliveries) {
+              deliver()
+            }
+            // プロセス死した端末の未送信の書き込みは、サーバーに届かない
+            const alive = [...groups.values()].some((group) =>
+              group.peers.some((peer) => peer.id === peerId),
+            )
+            if (!alive) {
+              return
+            }
+            for (const land of partition.writes) {
+              land()
+            }
+
+            // 書き込みの結果は、ここまでに積んだ配送を端末が受け取った後に返す。
+            // 各購読の末尾に印を積み、印が流れるか購読が終わるまで待つ
+            const waiting = new Set<Subscriber>()
+            for (const group of groups.values()) {
+              for (const subscriber of [
+                ...group.peerSubscribers,
+                ...group.requestSubscribers,
+                ...group.channelSubscribers,
+              ]) {
+                if (subscriber.peerId === peerId && subscriber.active) {
+                  waiting.add(subscriber)
+                  enqueueNow(subscriber, () => waiting.delete(subscriber))
+                }
+              }
+            }
+            const waitDrained = (): void => {
+              if ([...waiting].some((subscriber) => subscriber.active)) {
+                setTimeout(waitDrained, 0)
+                return
+              }
+              partition.markDrained()
+            }
+            waitDrained()
+          },
         }
       },
     },

@@ -618,6 +618,105 @@ describe('createMemoryHub', () => {
     expect(hub.inspect.snapshot('snapshot')).toBe('second')
   })
 
+  it('faults.partition: 遮断中は配送と書き込みを止め、heal で溜めた配送、書き込みの配送、ack の順に流す', async () => {
+    const { hub, a, b, aId, bId } = await connectTwo()
+    const events: string[] = []
+    a.subscribeRequests(
+      {},
+      {
+        onAdded: (request) => events.push(`added:${request.requestedBy}`),
+        onChanged: (request) =>
+          events.push(`changed:${String(request.responsedBy)}`),
+      },
+    )
+    const peerChanges: Peer[] = []
+    a.subscribePeers({
+      onAdded: () => undefined,
+      onChanged: (peer) => peerChanges.push(peer),
+      onRemoved: () => undefined,
+    })
+    await flushDeliveries()
+
+    const partition = hub.faults.partition(aId)
+
+    // 他端末の書き込みは着地するが、遮断中の端末へは届かない
+    const { id: fromB } = await b.pushRequest(
+      createEnvelope({ requestedBy: bId }),
+    )
+    await b.demotePeer(aId)
+    await flushDeliveries()
+    expect(events).toEqual([])
+    expect(peerChanges).toEqual([])
+
+    // 遮断中の端末の push は、自端末へだけ届く。サーバーには着地しない
+    const pushed = a.pushRequest(createEnvelope({ requestedBy: aId }))
+    const heartbeat = a.heartbeat()
+    void pushed.then(() => events.push('push-ack'))
+    await flushDeliveries()
+    expect(events).toEqual([`added:${aId}`])
+    expect(hub.inspect.requests(GROUP_ID).map((r) => r.id)).toEqual([fromB])
+    expect(
+      hub.inspect.peers(GROUP_ID).find((peer) => peer.id === aId)?.lastSeenAt,
+    ).toBeUndefined()
+
+    const responded = a.respondRequest(
+      fromB,
+      { ballot: 1, seq: 1, responsedBy: aId, responsed: 1, result: null },
+      null,
+    )
+    void responded.then(() => events.push('respond-ack'))
+    // serverNow は遮断中も答える
+    await expect(a.serverNow()).resolves.toBe(Date.now())
+
+    const healedAt = Date.now()
+    partition.heal()
+    await flushDeliveries()
+
+    await expect(heartbeat).resolves.toBeUndefined()
+    await expect(responded).resolves.toEqual({ committed: true })
+    expect(events).toEqual([
+      `added:${aId}`,
+      `added:${bId}`,
+      `changed:${aId}`,
+      'push-ack',
+      'respond-ack',
+    ])
+    expect(peerChanges.map((peer) => peer.role)).toEqual(['guest', 'guest'])
+    // heartbeat の時刻は、着地した時のサーバー時刻になる
+    expect(peerChanges[1]?.lastSeenAt).toBe(healedAt)
+    expect(hub.inspect.requests(GROUP_ID)).toHaveLength(2)
+
+    // heal の後は通常の配送へ戻る
+    await b.pushRequest(createEnvelope({ requestedBy: bId }))
+    await flushDeliveries()
+    expect(events.at(-1)).toBe(`added:${bId}`)
+  })
+
+  it('faults.partition: heal の直後の書き込みは、保留した書き込みを追い越さない', async () => {
+    const { hub, a, aId } = await connectTwo()
+    const partition = hub.faults.partition(aId)
+
+    void a.updateSelf({ role: 'guest' })
+    partition.heal()
+    void a.updateSelf({ role: 'player' })
+
+    expect(
+      hub.inspect.peers(GROUP_ID).find((peer) => peer.id === aId)?.role,
+    ).toBe('player')
+  })
+
+  it('faults.partition: プロセス死した端末の保留した書き込みは、heal しても着地しない', async () => {
+    const { hub, a, aId } = await connectTwo()
+    const partition = hub.faults.partition(aId)
+
+    void a.pushRequest(createEnvelope({ requestedBy: aId }))
+    hub.faults.disconnect(aId)
+    partition.heal()
+    await flushDeliveries()
+
+    expect(hub.inspect.requests(GROUP_ID)).toEqual([])
+  })
+
   it('respondRequest: expected と保存済み response の不一致を書かずに棄却し、現在値を返す (契約 18)', async () => {
     const { hub, a, b, aId, bId } = await connectTwo()
     const changed: RequestEnvelope[] = []
