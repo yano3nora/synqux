@@ -45,6 +45,14 @@ export type SynquxChannel<T> = {
    */
   publish(key: string, value: T): void
 
+  /**
+   * 複数 key の LWW 書き込み。通常は 1 回の transport 書き込みにまとまる。
+   * 契約は publish と同じ per-key LWW で、複数 key の atomic な反映は保証しない
+   * (実行待ちの coalesce で書き込みが分かれ得る)。throttle window は channel
+   * 単位で 1 つ持ち、window 中の呼び出しは key ごとの最新値へ coalesce される
+   */
+  publishMany(entries: Readonly<Record<string, T>>): void
+
   /** key の明示削除。全端末へ onRemoved が配送される。session 未開始は no-op */
   remove(key: string): Promise<void>
 
@@ -87,6 +95,12 @@ type ThrottleState = {
   pending: string | null
 }
 
+/** publishMany の channel 単位の throttle window。pending は key ごとの最新値 */
+type BatchThrottleState = {
+  timer: ReturnType<typeof setTimeout>
+  pending: Map<string, string>
+}
+
 type ChannelHandle = {
   name: string
   cleanup: ChannelCleanup
@@ -101,11 +115,13 @@ type ChannelHandle = {
 
   transportUnsubscribe: Unsubscribe | null
   throttles: Map<string, ThrottleState>
+  batchThrottle: BatchThrottleState | null
 
   /**
    * per-key の transport 書き込み直列 chain。publish (fire-and-forget) と
    * remove の発行順を完了順として保証し、「remove の後に in-flight の set が
-   * 着地して値が復活する」逆転を防ぐ (adapter 内部の await に依存しない)
+   * 着地して値が復活する」逆転を防ぐ (adapter 内部の await に依存しない)。
+   * 複数 key の書き込みは、含む全 key の chain の末尾を同じ entry が占める
    */
   opChains: Map<string, Promise<void>>
 
@@ -164,25 +180,35 @@ export const createChannelEngine = (
   let sessionGeneration = 0
 
   /**
-   * per-key の直列実行。op の失敗が chain を止めないよう、次の op は
-   * 前段の成否によらず実行する。chain の末尾が自分なら完了時に掃除する
+   * per-key の直列実行。op は keys 全ての前段の完了を待ち、keys 全ての chain の
+   * 末尾になる。op の失敗が chain を止めないよう、次の op は前段の成否によらず
+   * 実行する。chain の末尾が自分なら完了時に掃除する
    */
-  const enqueueKeyOp = (
+  const enqueueKeysOp = (
     handle: ChannelHandle,
-    key: string,
+    keys: readonly string[],
     op: () => Promise<void>,
   ): Promise<void> => {
     const generation = sessionGeneration
     const guarded = (): Promise<void> =>
       generation === sessionGeneration ? op() : Promise.resolve()
 
-    const previous = handle.opChains.get(key) ?? Promise.resolve()
-    const entry: Promise<void> = previous.then(guarded, guarded).finally(() => {
-      if (handle.opChains.get(key) === entry) {
-        handle.opChains.delete(key)
-      }
+    const previous = keys.flatMap((key) => {
+      const chain = handle.opChains.get(key)
+      return chain === undefined ? [] : [chain]
     })
-    handle.opChains.set(key, entry)
+    const entry: Promise<void> = Promise.allSettled(previous)
+      .then(guarded)
+      .finally(() => {
+        for (const key of keys) {
+          if (handle.opChains.get(key) === entry) {
+            handle.opChains.delete(key)
+          }
+        }
+      })
+    for (const key of keys) {
+      handle.opChains.set(key, entry)
+    }
     return entry
   }
 
@@ -290,16 +316,50 @@ export const createChannelEngine = (
       }
     }
     handle.throttles.clear()
+
+    if (handle.batchThrottle !== null) {
+      clearTimeout(handle.batchThrottle.timer)
+      handle.batchThrottle = null
+    }
   }
 
-  /** throttle 通過後の実送信。session が閉じていたら drop する */
-  const send = (handle: ChannelHandle, key: string, payload: string): void => {
+  const serialize = (
+    handle: ChannelHandle,
+    key: string,
+    value: unknown,
+  ): string => {
+    assertValidSegment('key', key)
+
+    const payload = JSON.stringify(value)
+    if (payload === undefined) {
+      throw new Error(
+        `channel "${handle.name}" publish requires a JSON-serializable value (got undefined-serializing input for key "${key}")`,
+      )
+    }
+    return payload
+  }
+
+  /**
+   * throttle 通過後の実送信。session が閉じていたら drop する。entries は
+   * 1 回の transport 書き込みにまとめる (単発の publish は 1 key の entries)
+   */
+  const send = (
+    handle: ChannelHandle,
+    entries: ReadonlyMap<string, string>,
+  ): void => {
     if (activeMode === 'standalone') {
-      handle.values.set(key, payload)
+      for (const [key, payload] of entries) {
+        handle.values.set(key, payload)
+      }
       // RTDB の local echo と同じ観測順 (publish → 非同期で自端末へ配送) に揃える
       queueMicrotask(() => {
-        if (activeMode === 'standalone' && handle.values.get(key) === payload) {
-          fanOutChanged(handle, key, payload)
+        if (activeMode !== 'standalone') {
+          return
+        }
+        for (const [key, payload] of entries) {
+          if (handle.values.get(key) === payload) {
+            fanOutChanged(handle, key, payload)
+          }
         }
       })
       return
@@ -308,29 +368,40 @@ export const createChannelEngine = (
     if (activeMode !== 'synced' || !transportSupportsChannels(transport)) {
       return
     }
+    const channelTransport = transport
 
-    // 実行待ちの publish があれば payload の差し替えだけで済ませる (LWW の
-    // coalesce)。RTT > throttle 間隔でも per-key の queue は高々 1 に保たれる
-    const queued = handle.queuedPublishes.get(key)
-    if (queued !== undefined) {
-      queued.payload = payload
+    // 実行待ちの publish がある key は payload の差し替えだけで済ませる (LWW の
+    // coalesce)。RTT > throttle 間隔でも per-key の queue は高々 1 に保たれる。
+    // 残りの key だけが新しい op になるため、entries は複数の書き込みへ分かれ得る
+    const slots = new Map<string, { payload: string }>()
+    for (const [key, payload] of entries) {
+      const queued = handle.queuedPublishes.get(key)
+      if (queued !== undefined) {
+        queued.payload = payload
+        continue
+      }
+      const slot = { payload }
+      handle.queuedPublishes.set(key, slot)
+      slots.set(key, slot)
+    }
+    if (slots.size === 0) {
       return
     }
 
     // per-key 直列 chain へ積む (発行順 = 完了順の保証)。publish は
     // fire-and-forget のため op 内で失敗を握り、chain と caller へ漏らさない
-    const slot = { payload }
-    handle.queuedPublishes.set(key, slot)
-    void enqueueKeyOp(handle, key, () => {
+    void enqueueKeysOp(handle, [...slots.keys()], () => {
       // 実行開始時点の最新 payload を掴む。以降の publish は新しい op になる。
       // identity 検査は remove barrier 後に登録された別 slot の誤削除防止
-      if (handle.queuedPublishes.get(key) === slot) {
-        handle.queuedPublishes.delete(key)
+      const payloads: [key: string, payload: string][] = []
+      for (const [key, slot] of slots) {
+        if (handle.queuedPublishes.get(key) === slot) {
+          handle.queuedPublishes.delete(key)
+        }
+        payloads.push([key, slot.payload])
       }
-      return transport
-        .publishChannel(handle.name, key, slot.payload, {
-          cleanup: handle.cleanup,
-        })
+
+      return write(handle, channelTransport, payloads)
         .then(() => {
           handle.publishFailureLogged = false
         })
@@ -348,26 +419,56 @@ export const createChannelEngine = (
     })
   }
 
-  const publish = (
+  const write = async (
     handle: ChannelHandle,
-    key: string,
-    value: unknown,
-  ): void => {
-    assertValidSegment('key', key)
-
-    const payload = JSON.stringify(value)
-    if (payload === undefined) {
-      throw new Error(
-        `channel "${handle.name}" publish requires a JSON-serializable value (got undefined-serializing input for key "${key}")`,
+    channelTransport: SynquxTransport &
+      Required<Pick<SynquxTransport, 'publishChannel'>>,
+    payloads: readonly [key: string, payload: string][],
+  ): Promise<void> => {
+    const options = { cleanup: handle.cleanup }
+    const [first] = payloads
+    if (payloads.length === 1 && first !== undefined) {
+      await channelTransport.publishChannel(
+        handle.name,
+        first[0],
+        first[1],
+        options,
       )
-    }
-
-    if (activeMode === null) {
       return
     }
 
+    if (channelTransport.publishChannelMany !== undefined) {
+      await channelTransport.publishChannelMany(
+        handle.name,
+        Object.fromEntries(payloads),
+        options,
+      )
+      return
+    }
+
+    // publishChannelMany 未実装の transport は key ごとの書き込みで代替する。
+    // 全 key の完了を待ってから失敗を返す — 先に抜けると in-flight の set が
+    // 残ったまま chain が進み、後続の remove を追い越される。async で包むのは
+    // adapter の同期 throw も同じ待ち合わせに載せるため
+    const results = await Promise.allSettled(
+      payloads.map(async ([key, payload]) =>
+        channelTransport.publishChannel(handle.name, key, payload, options),
+      ),
+    )
+    const failed = results.find((result) => result.status === 'rejected')
+    if (failed !== undefined) {
+      throw failed.reason
+    }
+  }
+
+  /** per-key throttle (leading + trailing) を通して 1 key を送る */
+  const sendThrottled = (
+    handle: ChannelHandle,
+    key: string,
+    payload: string,
+  ): void => {
     if (handle.throttleMs <= 0) {
-      send(handle, key, payload)
+      send(handle, new Map([[key, payload]]))
       return
     }
 
@@ -379,7 +480,7 @@ export const createChannelEngine = (
     }
 
     // leading: window 先頭は即時送信し、以後 throttleMs の間は trailing へ畳む
-    send(handle, key, payload)
+    send(handle, new Map([[key, payload]]))
     const state: ThrottleState = { timer: null, pending: null }
     state.timer = setTimeout(() => {
       state.timer = null
@@ -387,17 +488,90 @@ export const createChannelEngine = (
         const pending = state.pending
         state.pending = null
         // trailing 送信自体も次 window の leading として扱う (再帰で window 継続)
-        publish(handle, key, JSON.parse(pending) as unknown)
+        sendThrottled(handle, key, pending)
         return
       }
 
       // pending なしで window を終えた state は掃除する (触れた key ぶんの
-      // Map 成長を防ぐ)。再帰 publish 済みの場合は新 state に差し替え済み
+      // Map 成長を防ぐ)。再帰送信済みの場合は新 state に差し替え済み
       if (handle.throttles.get(key) === state) {
         handle.throttles.delete(key)
       }
     }, handle.throttleMs)
     handle.throttles.set(key, state)
+  }
+
+  /** channel 単位の throttle (leading + trailing) を通して複数 key を送る */
+  const sendManyThrottled = (
+    handle: ChannelHandle,
+    entries: ReadonlyMap<string, string>,
+  ): void => {
+    if (handle.throttleMs <= 0) {
+      send(handle, entries)
+      return
+    }
+
+    if (handle.batchThrottle !== null) {
+      for (const [key, payload] of entries) {
+        handle.batchThrottle.pending.set(key, payload)
+      }
+      return
+    }
+
+    send(handle, entries)
+    const state: BatchThrottleState = {
+      timer: setTimeout(() => {
+        if (handle.batchThrottle === state) {
+          handle.batchThrottle = null
+        }
+        if (state.pending.size > 0) {
+          sendManyThrottled(handle, state.pending)
+        }
+      }, handle.throttleMs),
+      pending: new Map(),
+    }
+    handle.batchThrottle = state
+  }
+
+  // publish と publishMany は throttle window が別のため、同じ key の古い送信待ち
+  // が後から着地しないよう、後に呼ばれた側が相手側の送信待ちを捨てる (後勝ち)
+
+  const publish = (
+    handle: ChannelHandle,
+    key: string,
+    value: unknown,
+  ): void => {
+    const payload = serialize(handle, key, value)
+
+    if (activeMode === null) {
+      return
+    }
+
+    handle.batchThrottle?.pending.delete(key)
+    sendThrottled(handle, key, payload)
+  }
+
+  const publishMany = (
+    handle: ChannelHandle,
+    entries: Readonly<Record<string, unknown>>,
+  ): void => {
+    // 全 key の検査を送信より先に済ませ、不正な入力で一部だけ送る状態を作らない
+    const payloads = new Map<string, string>()
+    for (const [key, value] of Object.entries(entries)) {
+      payloads.set(key, serialize(handle, key, value))
+    }
+
+    if (activeMode === null || payloads.size === 0) {
+      return
+    }
+
+    for (const key of payloads.keys()) {
+      const throttle = handle.throttles.get(key)
+      if (throttle !== undefined) {
+        throttle.pending = null
+      }
+    }
+    sendManyThrottled(handle, payloads)
   }
 
   const remove = async (handle: ChannelHandle, key: string): Promise<void> => {
@@ -411,6 +585,7 @@ export const createChannelEngine = (
       }
       handle.throttles.delete(key)
     }
+    handle.batchThrottle?.pending.delete(key)
 
     if (activeMode === 'standalone') {
       if (handle.values.delete(key)) {
@@ -434,7 +609,7 @@ export const createChannelEngine = (
 
     // in-flight の publish より後に着地させる (per-key 直列 chain)。
     // remove は意図的な操作のため publish と違い失敗を caller へ返す
-    await enqueueKeyOp(handle, key, () =>
+    await enqueueKeysOp(handle, [key], () =>
       transport.removeChannelValue(handle.name, key),
     )
   }
@@ -483,6 +658,7 @@ export const createChannelEngine = (
   const buildChannelApi = (handle: ChannelHandle): SynquxChannel<unknown> => {
     handle.api ??= {
       publish: (key, value) => publish(handle, key, value),
+      publishMany: (entries) => publishMany(handle, entries),
       remove: (key) => remove(handle, key),
       subscribe: (handlers) => subscribe(handle, handlers),
     }
@@ -523,6 +699,7 @@ export const createChannelEngine = (
         values: new Map(),
         transportUnsubscribe: null,
         throttles: new Map(),
+        batchThrottle: null,
         opChains: new Map(),
         queuedPublishes: new Map(),
         publishFailureLogged: false,

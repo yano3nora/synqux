@@ -830,6 +830,60 @@ export const firebaseTransport = (
       await set(valueRef, payload)
     },
 
+    async publishChannelMany(channel, entries, options) {
+      const currentSession = requireSession()
+
+      if (options.cleanup === 'disconnect') {
+        const unregistered = Object.keys(entries)
+          .map((key) => channelValuePath(currentSession.groupId, channel, key))
+          .filter(
+            (path) => !currentSession.channelDisconnectRegistered.has(path),
+          )
+
+        if (unregistered.length > 0) {
+          // publishChannel と同じ順序と drop 規則 (契約 15)。予約は key ごとに
+          // 接続中 1 回だけのため、まとめずに既存の形で張る
+          const epoch = currentSession.disconnectEpoch
+          const results = await Promise.allSettled(
+            unregistered.map(async (path) =>
+              onDisconnect(ref(db, path)).remove(),
+            ),
+          )
+          if (
+            session !== currentSession ||
+            currentSession.disconnectEpoch !== epoch
+          ) {
+            return
+          }
+
+          // 成功した予約は、他の key の失敗に関わらず管理対象へ入れる — 漏らすと
+          // 論理 disconnect で解除されない予約が server に残る。1 つでも失敗
+          // したら、予約の保証がない値を書かないよう書き込みごと失敗させる
+          let failure: PromiseRejectedResult | undefined
+          results.forEach((result, index) => {
+            const path = unregistered[index]
+            if (result.status === 'rejected') {
+              failure ??= result
+            } else if (path !== undefined) {
+              currentSession.channelDisconnectRegistered.add(path)
+            }
+          })
+          if (failure !== undefined) {
+            throw failure.reason
+          }
+        }
+      }
+
+      if (session !== currentSession) {
+        return
+      }
+      // channel node への update は指定した key だけを書き換え、atomic に反映する
+      await update(
+        ref(db, `channels/${currentSession.groupId}/${channel}`),
+        entries,
+      )
+    },
+
     async removeChannelValue(channel, key) {
       const currentSession = requireSession()
       const path = channelValuePath(currentSession.groupId, channel, key)

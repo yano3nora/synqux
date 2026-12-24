@@ -379,4 +379,380 @@ describe('channels (ADR-0028)', () => {
       /Invalid channel/,
     )
   })
+  describe('publishMany (#57)', () => {
+    /** transport の channel 書き込み呼び出しを数える */
+    const spyTransport = (raw: SynquxTransport) => {
+      const single = vi.fn(raw.publishChannel!)
+      const many = vi.fn(raw.publishChannelMany!)
+      const transport: SynquxTransport = {
+        ...raw,
+        publishChannel: single,
+        publishChannelMany: many,
+      }
+      return { transport, single, many }
+    }
+
+    it('synced: 複数 key を 1 回の transport 書き込みで送り、他端末へ key ごとに配送する', async () => {
+      const hub = createMemoryHub()
+      const { transport, single, many } = spyTransport(hub.createTransport())
+      const clientA = createClient(transport, {
+        onSubscribeFailed: () => undefined,
+      })
+      const clientB = createHubClient(hub)
+      const unsubscribeA = await subscribeSettled(clientA, {
+        groupId: GROUP_ID,
+      })
+      const unsubscribeB = await subscribeSettled(clientB, {
+        groupId: GROUP_ID,
+      })
+
+      const dragA = clientA.sync.channel<Cursor>('drag', { throttleMs: 0 })
+      const dragB = clientB.sync.channel<Cursor>('drag', { throttleMs: 0 })
+      const changed = vi.fn()
+      dragB.subscribe({ onChanged: changed, onRemoved: vi.fn() })
+
+      dragA.publishMany({ 'block-1': { x: 1 }, 'block-2': { x: 2 } })
+      await settle()
+
+      expect(many).toHaveBeenCalledTimes(1)
+      expect(single).not.toHaveBeenCalled()
+      expect(changed).toHaveBeenCalledWith('block-1', { x: 1 })
+      expect(changed).toHaveBeenCalledWith('block-2', { x: 2 })
+      expect(hub.inspect.channel(GROUP_ID, 'drag')).toEqual({
+        'block-1': JSON.stringify({ x: 1 }),
+        'block-2': JSON.stringify({ x: 2 }),
+      })
+
+      await unsubscribeA()
+      await unsubscribeB()
+    })
+
+    it('throttle: window 中の呼び出しを key ごとの最新値へ coalesce し、trailing で 1 回にまとめて送る', async () => {
+      const hub = createMemoryHub()
+      const { transport, single, many } = spyTransport(hub.createTransport())
+      const client = createClient(transport, {
+        onSubscribeFailed: () => undefined,
+      })
+      const unsubscribe = await subscribeSettled(client, { groupId: GROUP_ID })
+
+      const drag = client.sync.channel<Cursor>('drag', { throttleMs: 100 })
+      drag.publishMany({ 'block-1': { x: 0 }, 'block-2': { x: 0 } })
+      drag.publishMany({ 'block-1': { x: 1 }, 'block-2': { x: 1 } })
+      drag.publishMany({ 'block-2': { x: 2 }, 'block-3': { x: 2 } })
+      await vi.advanceTimersByTimeAsync(10)
+
+      // leading のみ送信済み
+      expect(hub.inspect.channel(GROUP_ID, 'drag')).toEqual({
+        'block-1': JSON.stringify({ x: 0 }),
+        'block-2': JSON.stringify({ x: 0 }),
+      })
+
+      await settle()
+      expect(hub.inspect.channel(GROUP_ID, 'drag')).toEqual({
+        'block-1': JSON.stringify({ x: 1 }),
+        'block-2': JSON.stringify({ x: 2 }),
+        'block-3': JSON.stringify({ x: 2 }),
+      })
+      expect(many).toHaveBeenCalledTimes(2) // leading + trailing
+      expect(single).not.toHaveBeenCalled()
+
+      await unsubscribe()
+    })
+
+    it('publish の送信待ちより後の publishMany が勝つ (古い trailing が後着しない)', async () => {
+      const hub = createMemoryHub()
+      const client = createHubClient(hub)
+      const unsubscribe = await subscribeSettled(client, { groupId: GROUP_ID })
+
+      const drag = client.sync.channel<Cursor>('drag', { throttleMs: 100 })
+      drag.publish('block-1', { x: 1 }) // leading
+      drag.publish('block-1', { x: 2 }) // per-key の送信待ち
+      drag.publishMany({ 'block-1': { x: 3 } })
+      await settle()
+
+      expect(hub.inspect.channel(GROUP_ID, 'drag')).toEqual({
+        'block-1': JSON.stringify({ x: 3 }),
+      })
+
+      await unsubscribe()
+    })
+
+    it('publishMany の送信待ちより後の publish が勝つ (古い trailing が後着しない)', async () => {
+      const hub = createMemoryHub()
+      const client = createHubClient(hub)
+      const unsubscribe = await subscribeSettled(client, { groupId: GROUP_ID })
+
+      const drag = client.sync.channel<Cursor>('drag', { throttleMs: 100 })
+      drag.publishMany({ 'block-1': { x: 1 }, 'block-2': { x: 1 } }) // leading
+      drag.publishMany({ 'block-1': { x: 2 }, 'block-2': { x: 2 } }) // 送信待ち
+      drag.publish('block-1', { x: 3 })
+      await settle()
+
+      expect(hub.inspect.channel(GROUP_ID, 'drag')).toEqual({
+        'block-1': JSON.stringify({ x: 3 }),
+        'block-2': JSON.stringify({ x: 2 }),
+      })
+
+      await unsubscribe()
+    })
+
+    it('publishMany 直後の remove で in-flight の書き込みが後着しても値が復活しない', async () => {
+      const hub = createMemoryHub()
+      const raw = hub.createTransport()
+
+      let releasePublish: () => void = () => undefined
+      const delayed: SynquxTransport = {
+        ...raw,
+        publishChannelMany: (channel, entries, options) =>
+          new Promise<void>((resolve, reject) => {
+            releasePublish = () => {
+              raw.publishChannelMany!(channel, entries, options).then(
+                resolve,
+                reject,
+              )
+            }
+          }),
+      }
+      const client = createClient(delayed, {
+        onSubscribeFailed: () => undefined,
+      })
+      const unsubscribe = await subscribeSettled(client, { groupId: GROUP_ID })
+
+      const drag = client.sync.channel<Cursor>('drag', { throttleMs: 100 })
+      drag.publishMany({ 'block-1': { x: 1 }, 'block-2': { x: 1 } })
+      drag.publishMany({ 'block-1': { x: 2 }, 'block-2': { x: 2 } }) // 送信待ち
+      const removing = drag.remove('block-1') // 送信待ちからも外れる
+
+      await vi.advanceTimersByTimeAsync(0)
+      releasePublish()
+      await settle()
+      await removing
+
+      expect(hub.inspect.channel(GROUP_ID, 'drag')).toEqual({
+        'block-2': JSON.stringify({ x: 2 }),
+      })
+
+      await unsubscribe()
+    })
+
+    it('remove の後の publishMany は remove より後に着地して値が残る', async () => {
+      const hub = createMemoryHub()
+      const raw = hub.createTransport()
+
+      let releaseRemove: () => void = () => undefined
+      const delayed: SynquxTransport = {
+        ...raw,
+        removeChannelValue: (channel, key) =>
+          new Promise<void>((resolve, reject) => {
+            releaseRemove = () => {
+              raw.removeChannelValue!(channel, key).then(resolve, reject)
+            }
+          }),
+      }
+      const client = createClient(delayed, {
+        onSubscribeFailed: () => undefined,
+      })
+      const unsubscribe = await subscribeSettled(client, { groupId: GROUP_ID })
+
+      const drag = client.sync.channel<Cursor>('drag', { throttleMs: 0 })
+      drag.publish('block-1', { x: 1 })
+      await settle()
+      const removing = drag.remove('block-1')
+      drag.publishMany({ 'block-1': { x: 2 }, 'block-2': { x: 2 } })
+
+      // remove が in-flight の間、block-1 を含む書き込みは全 key が待つ
+      await vi.advanceTimersByTimeAsync(0)
+      expect(hub.inspect.channel(GROUP_ID, 'drag')).toEqual({
+        'block-1': JSON.stringify({ x: 1 }),
+      })
+
+      releaseRemove()
+      await removing
+      await settle()
+
+      expect(hub.inspect.channel(GROUP_ID, 'drag')).toEqual({
+        'block-1': JSON.stringify({ x: 2 }),
+        'block-2': JSON.stringify({ x: 2 }),
+      })
+
+      await unsubscribe()
+    })
+
+    it('in-flight 中の publishMany は実行待ちの書き込みへ coalesce される', async () => {
+      const hub = createMemoryHub()
+      const raw = hub.createTransport()
+
+      const releases: (() => void)[] = []
+      const published: Record<string, string>[] = []
+      const gated: SynquxTransport = {
+        ...raw,
+        publishChannelMany: (channel, entries, options) =>
+          new Promise<void>((resolve, reject) => {
+            releases.push(() => {
+              published.push({ ...entries })
+              raw.publishChannelMany!(channel, entries, options).then(
+                resolve,
+                reject,
+              )
+            })
+          }),
+      }
+      const client = createClient(gated, {
+        onSubscribeFailed: () => undefined,
+      })
+      const unsubscribe = await subscribeSettled(client, { groupId: GROUP_ID })
+
+      const drag = client.sync.channel<Cursor>('drag', { throttleMs: 0 })
+      drag.publishMany({ 'block-1': { x: 1 }, 'block-2': { x: 1 } })
+      await vi.advanceTimersByTimeAsync(0) // 1 件目が in-flight
+      drag.publishMany({ 'block-1': { x: 2 }, 'block-2': { x: 2 } })
+      drag.publishMany({ 'block-1': { x: 3 }, 'block-2': { x: 3 } })
+
+      releases.shift()!()
+      await settle()
+      releases.shift()!()
+      await settle()
+
+      expect(releases).toHaveLength(0) // op は 2 件しか作られていない
+      expect(published).toEqual([
+        {
+          'block-1': JSON.stringify({ x: 1 }),
+          'block-2': JSON.stringify({ x: 1 }),
+        },
+        {
+          'block-1': JSON.stringify({ x: 3 }),
+          'block-2': JSON.stringify({ x: 3 }),
+        },
+      ])
+
+      await unsubscribe()
+    })
+
+    it('publishChannelMany の無い transport では key ごとの書き込みで代替する', async () => {
+      const hub = createMemoryHub()
+      const { publishChannelMany: _publishChannelMany, ...raw } =
+        hub.createTransport()
+      const single = vi.fn(raw.publishChannel!)
+      const client = createClient(
+        { ...raw, publishChannel: single } as SynquxTransport,
+        { onSubscribeFailed: () => undefined },
+      )
+      const unsubscribe = await subscribeSettled(client, { groupId: GROUP_ID })
+
+      const drag = client.sync.channel<Cursor>('drag', { throttleMs: 0 })
+      drag.publishMany({ 'block-1': { x: 1 }, 'block-2': { x: 2 } })
+      await settle()
+
+      expect(single).toHaveBeenCalledTimes(2)
+      expect(hub.inspect.channel(GROUP_ID, 'drag')).toEqual({
+        'block-1': JSON.stringify({ x: 1 }),
+        'block-2': JSON.stringify({ x: 2 }),
+      })
+
+      await unsubscribe()
+    })
+
+    it('代替の書き込みの 1 つが同期 throw しても、開始済みの書き込みを待ってから次の op へ進む', async () => {
+      const hub = createMemoryHub()
+      const { publishChannelMany: _publishChannelMany, ...raw } =
+        hub.createTransport()
+
+      let releasePublish: () => void = () => undefined
+      const faulty = {
+        ...raw,
+        publishChannel: (
+          channel: string,
+          key: string,
+          payload: string,
+          options: { cleanup: 'disconnect' | 'none' },
+        ): Promise<void> => {
+          if (key === 'block-2') {
+            throw new Error('sync failure')
+          }
+          if (key === 'block-1') {
+            return new Promise<void>((resolve, reject) => {
+              releasePublish = () => {
+                raw.publishChannel!(channel, key, payload, options).then(
+                  resolve,
+                  reject,
+                )
+              }
+            })
+          }
+          return raw.publishChannel!(channel, key, payload, options)
+        },
+      } as SynquxTransport
+      const client = createClient(faulty, {
+        onSubscribeFailed: () => undefined,
+      })
+      const unsubscribe = await subscribeSettled(client, { groupId: GROUP_ID })
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+      const drag = client.sync.channel<Cursor>('drag', { throttleMs: 0 })
+      drag.publishMany({
+        'block-1': { x: 1 },
+        'block-2': { x: 1 },
+        'block-3': { x: 1 },
+      })
+      const removing = drag.remove('block-1')
+
+      await vi.advanceTimersByTimeAsync(0)
+      releasePublish() // remove より後に解放しても、remove は publish の完了を待つ
+      await settle()
+      await removing
+
+      // block-1 は復活せず、throw した key の後ろの block-3 も書かれる
+      expect(hub.inspect.channel(GROUP_ID, 'drag')).toEqual({
+        'block-3': JSON.stringify({ x: 1 }),
+      })
+      expect(errorSpy).toHaveBeenCalledTimes(1)
+
+      errorSpy.mockRestore()
+      await unsubscribe()
+    })
+
+    it('standalone: 全 key を self-loop 配送する', async () => {
+      const client = createHubClient(createMemoryHub())
+      await client.sync.subscribe({
+        store: client.store,
+        groupId: GROUP_ID,
+        mode: 'standalone',
+        localSnapshots: false,
+      })
+
+      const drag = client.sync.channel<Cursor>('drag', { throttleMs: 0 })
+      const changed = vi.fn()
+      drag.subscribe({ onChanged: changed, onRemoved: vi.fn() })
+
+      drag.publishMany({ 'block-1': { x: 1 }, 'block-2': { x: 2 } })
+      await settle(1)
+
+      expect(changed).toHaveBeenCalledWith('block-1', { x: 1 })
+      expect(changed).toHaveBeenCalledWith('block-2', { x: 2 })
+
+      await client.sync.unsubscribe()
+    })
+
+    it('不正な key を含む呼び出しは何も送らずに throw し、空の entries は何もしない', async () => {
+      const hub = createMemoryHub()
+      const { transport, single, many } = spyTransport(hub.createTransport())
+      const client = createClient(transport, {
+        onSubscribeFailed: () => undefined,
+      })
+      const unsubscribe = await subscribeSettled(client, { groupId: GROUP_ID })
+
+      const drag = client.sync.channel<Cursor>('drag', { throttleMs: 0 })
+      expect(() =>
+        drag.publishMany({ 'block-1': { x: 1 }, 'bad.key': { x: 2 } }),
+      ).toThrow(/Invalid channel/)
+      drag.publishMany({})
+      await settle()
+
+      expect(single).not.toHaveBeenCalled()
+      expect(many).not.toHaveBeenCalled()
+      expect(hub.inspect.channel(GROUP_ID, 'drag')).toEqual({})
+
+      await unsubscribe()
+    })
+  })
 })
