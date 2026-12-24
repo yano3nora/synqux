@@ -415,6 +415,10 @@ export const cursors = synqux.channel<{ x: number; y: number }>('cursors', {
 // publisher (e.g. a mousemove handler; key = own peer id)
 cursors.publish(selfId, { x, y }) // throttled per key (leading + trailing, default 70ms)
 
+// several keys at once (e.g. dragging a multi-selection) — one transport write
+const pieces = synqux.channel<{ x: number; y: number }>('pieces')
+pieces.publishMany({ pieceA: { x: 50, y: 40 }, pieceB: { x: 80, y: 40 } })
+
 // subscriber (bind to your own per-key store, e.g. a jotai atomFamily)
 const unsubscribe = cursors.subscribe({
   onChanged: (peerId, position) => setCursorAtom(peerId, position),
@@ -427,9 +431,10 @@ const unsubscribe = cursors.subscribe({
 - Channel data never enters Redux, snapshots, or restore — **do not use it for game-deciding state**. When a final position matters (e.g. after a drag ends), commit it to synced state with a normal synced action.
 - `publish` is fire-and-forget and silently dropped before `subscribe()` starts a session; subscription registrations survive across sessions and re-attach automatically.
 - `throttleMs` coalesces publishes per key inside the window (intermediate values are dropped, the latest always lands thanks to the trailing send), so event handlers can publish on every `mousemove` / drag move without their own throttling. Deliveries to subscribers follow the same cadence.
+- `publishMany` sends several keys in one transport write (the firebase transport uses a single multi-key `update`). It has its own throttle window per channel, coalescing to the latest value per key. The contract stays per-key last-write-wins: mixing `publish`, `publishMany` and `remove` on the same key keeps call order, but the keys of one call are **not guaranteed to land atomically** (a call can split across writes when it coalesces with a write still waiting to be sent). Deliveries to subscribers stay per key.
 - Standalone sessions self-loop deliveries in memory with the same semantics; values are discarded when the session ends.
 - `cleanup: 'disconnect'` keys should be publisher-unique (typically the peer id). Default `'none'` retains values for the group's lifetime — deleting them when a group is discarded is the consumer's data lifecycle, like `connections/` and `requests/`.
-- Requires a transport with channel support (the bundled firebase transport and MemoryHub have it); a synced subscribe fails fast otherwise.
+- Requires a transport with channel support (the bundled firebase transport and MemoryHub have it); a synced subscribe fails fast otherwise. A transport without `publishChannelMany` still supports `publishMany` — the keys are written one by one.
 
 ### Throttle snapshot writes and read the inspections (`snapshot` / `inspections`)
 
@@ -712,7 +717,7 @@ Types (all contract types are exported from the main entry):
 | `SynquxRootState` / `SynquxState` / `PendingRequest` | Composed rootReducer state / internal slice state and pending request |
 | `SynquxChannel` / `SynquxChannelOptions` / `SynquxChannelHandlers` | High-frequency ephemeral channel handle / options / subscription handlers (handles come from the instance's `synqux.channel()`, ADR-0028) |
 | `ChannelCleanup` / `ChannelValueHandlers` | Channel cleanup policy (`'disconnect'` / `'none'`) and the adapter-facing subscription handler contract |
-| `SynquxTransport` / `RequestEnvelope` | Transport abstraction and request envelope (contract for adapter authors; channels add three optional methods, inspections one) |
+| `SynquxTransport` / `RequestEnvelope` | Transport abstraction and request envelope (contract for adapter authors; channels add three optional methods plus the optional `publishChannelMany`, inspections one) |
 | `SnapshotStore` / `SnapshotFence` / `SnapshotEnvelope` | Snapshot persistence contract (fenced conditional writes) |
 | `Unsubscribe` | Unsubscribe function |
 

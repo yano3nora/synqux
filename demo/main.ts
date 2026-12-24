@@ -192,6 +192,51 @@ el('storm200').onclick = () => startStorm(200)
 el('lock-toggle').onclick = () =>
   store.dispatch(setLocked(!store.getState().demo.ledger.locked))
 
+// ---- Channel: move several keys at once (publishMany vs publish per key) ----
+const PIECE_KEYS = ['piece-a', 'piece-b', 'piece-c']
+const pieces = synqux.channel<{ x: number }>('pieces')
+const pieceValues = new Map<string, number>()
+// Count the keys delivered within one task, to see whether a multi-key write
+// reaches this tab together.
+let deliveryCount = 0
+
+pieces.subscribe({
+  onChanged: (key, value) => {
+    pieceValues.set(key, value.x)
+    // Channel values come from other tabs, so render them as text, not HTML.
+    el('pieces').replaceChildren(
+      ...[...pieceValues]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([pieceKey, x]) => {
+          const item = document.createElement('li')
+          item.textContent = `${pieceKey}: ${String(x)}`
+          return item
+        }),
+    )
+
+    if (deliveryCount === 0) {
+      window.setTimeout(() => {
+        el('pieces-burst').textContent = String(deliveryCount)
+        deliveryCount = 0
+      }, 0)
+    }
+    deliveryCount += 1
+  },
+  onRemoved: () => undefined,
+})
+
+const nextPieceX = (): number => Math.floor(Math.random() * 1000)
+el('pieces-many').onclick = () => {
+  const x = nextPieceX()
+  pieces.publishMany(Object.fromEntries(PIECE_KEYS.map((key) => [key, { x }])))
+}
+el('pieces-each').onclick = () => {
+  const x = nextPieceX()
+  for (const key of PIECE_KEYS) {
+    pieces.publish(key, { x })
+  }
+}
+
 const setRole = async (nextRole: PeerRole): Promise<void> => {
   try {
     await synqux.setRole(nextRole)

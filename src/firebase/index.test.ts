@@ -1101,6 +1101,148 @@ describe('firebaseTransport', () => {
     )
   })
 
+  it('publishChannelMany: channel node への update 1 回で複数 key を書く', async () => {
+    h.pushKeys.push('conn-1')
+    const { transport } = await connect()
+    const presenceDisconnects = h.onDisconnectMock.mock.calls.length
+    const sets = h.setMock.mock.calls.length
+    const updates = h.updateMock.mock.calls.length
+
+    await transport.publishChannelMany!(
+      'drag',
+      { 'block-1': '{"x":1}', 'block-2': '{"x":2}' },
+      { cleanup: 'none' },
+    )
+
+    expect(h.updateMock).toHaveBeenCalledTimes(updates + 1)
+    expect(h.updateMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: `channels/${GROUP_ID}/drag` }),
+      { 'block-1': '{"x":1}', 'block-2': '{"x":2}' },
+    )
+    expect(h.setMock).toHaveBeenCalledTimes(sets)
+    expect(h.onDisconnectMock).toHaveBeenCalledTimes(presenceDisconnects)
+  })
+
+  it("publishChannelMany: cleanup 'disconnect' は update より先に、未登録の key だけ onDisconnect を確定する", async () => {
+    h.pushKeys.push('conn-1')
+    const { transport } = await connect()
+
+    await transport.publishChannel!('cursors', 'key-1', '{"x":0}', {
+      cleanup: 'disconnect',
+    })
+    const disconnects = h.onDisconnectMock.mock.calls.length
+
+    await transport.publishChannelMany!(
+      'cursors',
+      { 'key-1': '{"x":1}', 'key-2': '{"x":1}' },
+      { cleanup: 'disconnect' },
+    )
+
+    // key-1 は登録済み。key-2 だけを update より先に登録する (契約 15)
+    expect(h.onDisconnectMock).toHaveBeenCalledTimes(disconnects + 1)
+    expect(h.onDisconnectMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: `channels/${GROUP_ID}/cursors/key-2` }),
+    )
+    const disconnectOrder = h.onDisconnectMock.mock.invocationCallOrder.at(-1)!
+    const updateOrder = h.updateMock.mock.invocationCallOrder.at(-1)!
+    expect(disconnectOrder).toBeLessThan(updateOrder)
+
+    // 2 回目は全 key が登録済みのため、予約を張り直さない
+    await transport.publishChannelMany!(
+      'cursors',
+      { 'key-1': '{"x":2}', 'key-2': '{"x":2}' },
+      { cleanup: 'disconnect' },
+    )
+    expect(h.onDisconnectMock).toHaveBeenCalledTimes(disconnects + 1)
+  })
+
+  it('publishChannelMany: onDisconnect 登録の完了まで update を待ち、待機中に切断を観測したら drop する', async () => {
+    h.pushKeys.push('conn-1')
+    const { transport } = await connect()
+    const watcher = h.connectedSubscriptions.at(-1)!
+    const updates = h.updateMock.mock.calls.length
+
+    const pendingRemove = (): { release: () => void } => {
+      const gate = { release: (): void => undefined }
+      h.onDisconnectMock.mockImplementationOnce(() => ({
+        remove: vi.fn(
+          () =>
+            new Promise<undefined>((resolve) => {
+              gate.release = () => resolve(undefined)
+            }),
+        ),
+        cancel: vi.fn(async () => undefined),
+      }))
+      return gate
+    }
+
+    // 登録が完了するまで update を実行しない (契約 15 の登録順)
+    const first = pendingRemove()
+    const publishing = transport.publishChannelMany!(
+      'cursors',
+      { 'key-1': '{"x":1}' },
+      { cleanup: 'disconnect' },
+    )
+    await Promise.resolve()
+    expect(h.updateMock).toHaveBeenCalledTimes(updates)
+    first.release()
+    await publishing
+    expect(h.updateMock).toHaveBeenCalledTimes(updates + 1)
+
+    // 登録の await 中に切断を観測したら、書き込みごと drop する
+    const second = pendingRemove()
+    const dropped = transport.publishChannelMany!(
+      'cursors',
+      { 'key-2': '{"x":1}' },
+      { cleanup: 'disconnect' },
+    )
+    watcher.callback({ val: () => false })
+    second.release()
+    await dropped
+    expect(h.updateMock).toHaveBeenCalledTimes(updates + 1)
+  })
+
+  it('publishChannelMany: 一部の onDisconnect 登録が失敗しても、成功した key の予約を管理対象に残す', async () => {
+    h.pushKeys.push('conn-1')
+    const { transport } = await connect()
+    const updates = h.updateMock.mock.calls.length
+
+    // key-1 の登録は成功し、key-2 の登録だけ失敗する
+    h.onDisconnectMock
+      .mockImplementationOnce(() => ({
+        remove: vi.fn(async () => undefined),
+        cancel: vi.fn(async () => undefined),
+      }))
+      .mockImplementationOnce(() => ({
+        remove: vi.fn(async () => {
+          throw new Error('permission denied')
+        }),
+        cancel: vi.fn(async () => undefined),
+      }))
+
+    await expect(
+      transport.publishChannelMany!(
+        'cursors',
+        { 'key-1': '{"x":1}', 'key-2': '{"x":1}' },
+        { cleanup: 'disconnect' },
+      ),
+    ).rejects.toThrow('permission denied')
+    expect(h.updateMock).toHaveBeenCalledTimes(updates) // 予約なしの値を書かない
+
+    // 次の書き込みは、失敗した key-2 だけを登録し直す
+    const disconnects = h.onDisconnectMock.mock.calls.length
+    await transport.publishChannelMany!(
+      'cursors',
+      { 'key-1': '{"x":2}', 'key-2': '{"x":2}' },
+      { cleanup: 'disconnect' },
+    )
+    expect(h.onDisconnectMock).toHaveBeenCalledTimes(disconnects + 1)
+    expect(h.onDisconnectMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: `channels/${GROUP_ID}/cursors/key-2` }),
+    )
+    expect(h.updateMock).toHaveBeenCalledTimes(updates + 1)
+  })
+
   it("publishChannel: cleanup 'none' は onDisconnect を登録しない", async () => {
     h.pushKeys.push('conn-1')
     const { transport } = await connect()

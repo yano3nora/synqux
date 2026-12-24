@@ -874,6 +874,26 @@ export function createMemoryHub(): MemoryHub {
         )
       },
 
+      async publishChannelMany(channel, entries, options) {
+        const { group, peerId } = assertConnected()
+        const values =
+          group.channels.get(channel) ?? new Map<string, ChannelValue>()
+        group.channels.set(channel, values)
+
+        // 全 key を書いてから配送する (1 回の書き込みで同時に反映される)
+        const cleanupOwner = options.cleanup === 'disconnect' ? peerId : null
+        for (const [key, payload] of Object.entries(entries)) {
+          values.set(key, { payload, cleanupOwner })
+        }
+        for (const [key, payload] of Object.entries(entries)) {
+          notifyChannelSubscribers(
+            group,
+            channel,
+            (subscriber) => () => subscriber.handlers.onChanged(key, payload),
+          )
+        }
+      },
+
       async removeChannelValue(channel, key) {
         const { group } = assertConnected()
         const values = group.channels.get(channel)
@@ -938,6 +958,7 @@ export function createMemoryHub(): MemoryHub {
       loadSnapshot: throughPartition(transport.loadSnapshot),
       inspectResponse: throughPartition(transport.inspectResponse),
       publishChannel: throughPartition(transport.publishChannel),
+      publishChannelMany: throughPartition(transport.publishChannelMany),
       removeChannelValue: throughPartition(transport.removeChannelValue),
     }
   }

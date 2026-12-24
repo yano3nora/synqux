@@ -402,7 +402,11 @@ export type SnapshotStore = {
  *    済みの不透明文字列で、adapter は parse しない。
  *    publishChannel が内部 await (予約登録等) を跨ぐ場合は、書き込み前に接続
  *    session の同一性を再検査し、disconnect 後の後着 write を作らないこと
- *    (drop してよい — LWW のため次の publish が上書きする)
+ *    (drop してよい — LWW のため次の publish が上書きする)。
+ *    publishChannelMany は単独で optional。複数 key を 1 回の書き込みで反映し、
+ *    購読者への配送は key ごとのままとする。cleanup と session 再検査の規則は
+ *    publishChannel と同じ。未実装の adapter では core が publishChannel を
+ *    key ごとに呼んで代替する
  * 15.【channel cleanup (ADR-0028)】cleanup 'disconnect' で publish された
  *    (channel, key) は、publish した接続の切断 (disconnect() 呼び出し・
  *    プロセス死・ネットワーク断) で削除し、onRemoved を全端末へ配送すること。
@@ -552,6 +556,16 @@ export type SynquxTransport = SnapshotStore & {
     channel: string,
     key: string,
     payload: string,
+    options: { cleanup: ChannelCleanup },
+  ): Promise<void>
+
+  /**
+   * 複数 key の LWW 書き込み (契約 14-15)。entries は key → payload。
+   * 未実装なら core が publishChannel を key ごとに呼ぶ
+   */
+  publishChannelMany?(
+    channel: string,
+    entries: Readonly<Record<string, string>>,
     options: { cleanup: ChannelCleanup },
   ): Promise<void>
 
